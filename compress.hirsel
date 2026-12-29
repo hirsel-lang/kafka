@@ -85,6 +85,10 @@ const ZSTD_REUSE_WINDOW_LOG: u8 = 20
 
 const ZSTD_REUSE_MAX_BYTES: u64 = 1048576
 
+const ZSTD_ENC_WINDOW_LOG: u8 = 18
+
+const ZSTD_ENC_REUSE_MAX_BYTES: u64 = 262144
+
 fn has_xerial_header(data: View[Bytes]) -> bool noalloc {
     if list.len(data) < 16 {
         return false
@@ -188,7 +192,11 @@ fn decompress_snappy_kafka(
     Ok(())
 }
 
-fn compress_lz4_frame(data: View[Bytes], mut out: Bytes) -> Result[(), WireError] {
+fn compress_lz4_frame_with(
+    data: View[Bytes],
+    mut out: Bytes,
+    mut scratch: Bytes,
+) -> Result[(), WireError] {
     let total = list.len(data)
     list.reserve(mut out, 15 + total / 2)
     list.put_word_le(mut out, LZ4_FRAME_MAGIC)
@@ -197,8 +205,10 @@ fn compress_lz4_frame(data: View[Bytes], mut out: Bytes) -> Result[(), WireError
     list.push(mut out, LZ4_HEADER_CHECKSUM)
     if total > 0 {
         let block_cap = order.min(total, LZ4_BLOCK_SIZE)
-        let mut scratch: Bytes = list.new()
-        list.fill(mut scratch, lz4.compress_bound(block_cap), 0u8)
+        let need = lz4.compress_bound(block_cap)
+        if list.len(scratch) < need {
+            list.fill(mut scratch, need - list.len(scratch), 0u8)
+        }
         let mut at = 0u64
         while at < total {
             let end = order.min(at + LZ4_BLOCK_SIZE, total)
@@ -447,6 +457,68 @@ fn decompress_zstd_reusable(
     }
 }
 
+fn compress_zstd_reusable(
+    data: View[Bytes],
+    mut out: Bytes,
+    mut zstd_enc: Option[std.zstd.Encoder],
+) -> Result[(), WireError] {
+    let Some(lvl) = std.zstd.checked_level(3) else {
+        return Error(CompressionFailed)
+    }
+    let profile = std.zstd.Profile(level: lvl, window_log: ZSTD_ENC_WINDOW_LOG, checksum: false)
+    let n = list.len(data)
+    if n <= ZSTD_ENC_REUSE_MAX_BYTES {
+        if let Some(bound) = std.zstd.encode_bound(profile, n) {
+            if option.is_none(zstd_enc) {
+                if let Ok(take enc) = std.zstd.try_encoder(profile, ZSTD_ENC_REUSE_MAX_BYTES) {
+                    zstd_enc = Some(take enc)
+                }
+            }
+            if let Some(mut enc) = zstd_enc {
+                let out_start = list.len(out)
+                list.reserve(mut out, bound)
+                if let std.zstd.Fit = std.zstd.encode_bounded(mut enc, mut out, data, bound) {
+                    return Ok(())
+                }
+                list.truncate(mut out, out_start)
+            }
+        }
+    }
+    std.zstd.encode(mut out, data, lvl)
+    Ok(())
+}
+
+pub fn compress_payload_with(
+    codec: Compression,
+    data: View[Bytes],
+    mut out: Bytes,
+    mut lz4_scratch: Bytes,
+    mut zstd_enc: Option[std.zstd.Encoder],
+) -> Result[(), WireError] {
+    let start = list.len(out)
+    let res = match codec {
+        None => {
+            list.append(mut out, data)
+            Ok(())
+        },
+        Gzip => match std.flate.checked_level(6) {
+            Some(lvl) => {
+                std.flate.encode(mut out, std.flate.Gzip, data, lvl)
+                Ok(())
+            },
+            None => Error(CompressionFailed),
+        },
+        Snappy => compress_xerial_snappy(data, mut out),
+        Lz4 => compress_lz4_frame_with(data, mut out, mut lz4_scratch),
+        Zstd => compress_zstd_reusable(data, mut out, mut zstd_enc),
+    }
+    if let Error(e) = res {
+        list.truncate(mut out, start)
+        return Error(e)
+    }
+    Ok(())
+}
+
 pub fn compress_payload(
     codec: Compression,
     data: View[Bytes],
@@ -466,7 +538,10 @@ pub fn compress_payload(
             None => Error(CompressionFailed),
         },
         Snappy => compress_xerial_snappy(data, mut out),
-        Lz4 => compress_lz4_frame(data, mut out),
+        Lz4 => {
+            let mut scratch: Bytes = list.new()
+            compress_lz4_frame_with(data, mut out, mut scratch)
+        },
         Zstd => match std.zstd.checked_level(3) {
             Some(lvl) => {
                 std.zstd.encode(mut out, data, lvl)

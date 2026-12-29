@@ -32,6 +32,8 @@ pub const ERR_NOT_LEADER_OR_FOLLOWER: i16 = 6
 
 pub const ERR_MESSAGE_TOO_LARGE: i16 = 10
 
+pub const ERR_COORDINATOR_LOAD_IN_PROGRESS: i16 = 14
+
 pub const ERR_COORDINATOR_NOT_AVAILABLE: i16 = 15
 
 pub const ERR_NOT_COORDINATOR: i16 = 16
@@ -577,7 +579,7 @@ fn uvarint_len(v: u64) -> u64 noalloc {
     }
 }
 
-fn zigzag32_len(v: i32) -> u64 noalloc {
+pub fn zigzag32_len(v: i32) -> u64 noalloc {
     let encoded: u32 = int.truncate::[i32, u32]((v << 1) ^ (v >> 31))
     uvarint_len(int.widen(encoded))
 }
@@ -587,7 +589,7 @@ fn zigzag64_len(v: i64) -> u64 noalloc {
     uvarint_len(encoded)
 }
 
-fn record_body_len(
+pub fn record_body_len(
     ts_delta: i64,
     off_delta: i32,
     key: Option[Bytes],
@@ -632,7 +634,7 @@ fn record_body_len(
     len
 }
 
-fn write_batch_record(
+pub fn write_batch_record(
     mut dst: Bytes,
     ts_delta: i64,
     off_delta: i32,
@@ -680,6 +682,42 @@ fn write_batch_record(
     }
 }
 
+pub fn begin_record_batch_header(
+    mut out: Bytes,
+    base_offset: i64,
+    compression: Compression,
+    last_offset_delta: i32,
+    base_timestamp: i64,
+    max_ts: i64,
+    producer_id: i64,
+    producer_epoch: i16,
+    base_sequence: i32,
+    rec_count: u64,
+) {
+    put_i64(mut out, base_offset)
+    put_i32(mut out, 0i32)
+    put_i32(mut out, -1i32)
+    put_i8(mut out, 2i8)
+    put_u32(mut out, 0u32)
+    let attrs: i16 = int.widen(compression_code(compression))
+    put_i16(mut out, attrs)
+    put_i32(mut out, last_offset_delta)
+    put_i64(mut out, base_timestamp)
+    put_i64(mut out, max_ts)
+    put_i64(mut out, producer_id)
+    put_i16(mut out, producer_epoch)
+    put_i32(mut out, base_sequence)
+    put_i32(mut out, int.truncate::[u64, i32](rec_count))
+}
+
+pub fn finish_record_batch(mut out: Bytes, batch_start: u64) noalloc {
+    let batch_end = list.len(out)
+    let crc = crc32c.update(0u32, list.slice(out, batch_start + 21, batch_end))
+    let batch_len: u32 = int.truncate::[u64, u32](batch_end - batch_start - 12)
+    list.set_word_be(mut out, batch_start + 8, batch_len)
+    list.set_word_be(mut out, batch_start + 17, crc)
+}
+
 pub fn encode_record_batch(
     base_offset: i64,
     compression: Compression,
@@ -711,20 +749,18 @@ pub fn encode_record_batch(
         61 + raw_len / 2 + 64
     }
     list.reserve(mut out, reserve_extra)
-    put_i64(mut out, base_offset)
-    put_i32(mut out, 0i32)
-    put_i32(mut out, -1i32)
-    put_i8(mut out, 2i8)
-    put_u32(mut out, 0u32)
-    let attrs: i16 = int.widen(compression_code(compression))
-    put_i16(mut out, attrs)
-    put_i32(mut out, last_offset_delta)
-    put_i64(mut out, base_timestamp)
-    put_i64(mut out, max_ts)
-    put_i64(mut out, producer_id)
-    put_i16(mut out, producer_epoch)
-    put_i32(mut out, base_sequence)
-    put_i32(mut out, int.truncate::[u64, i32](rec_count))
+    begin_record_batch_header(
+        mut out,
+        base_offset,
+        compression,
+        last_offset_delta,
+        base_timestamp,
+        max_ts,
+        producer_id,
+        producer_epoch,
+        base_sequence,
+        rec_count,
+    )
     if let None = compression {
         for i in 0u64 .. rec_count {
             let r = records[i]
@@ -755,11 +791,7 @@ pub fn encode_record_batch(
             return Error(e)
         }
     }
-    let batch_end = list.len(out)
-    let crc = crc32c.update(0u32, list.slice(out, batch_start + 21, batch_end))
-    let batch_len: u32 = int.truncate::[u64, u32](batch_end - batch_start - 12)
-    list.set_word_be(mut out, batch_start + 8, batch_len)
-    list.set_word_be(mut out, batch_start + 17, crc)
+    finish_record_batch(mut out, batch_start)
     Ok(())
 }
 
@@ -874,16 +906,16 @@ fn decode_record_list(
     Ok(take recs)
 }
 
-pub fn decode_record_batches(
+pub fn decode_record_batches_with(
     data: View[Bytes],
     max_output: u64,
     allow_partial_tail: bool,
+    mut raw_records: Bytes,
+    mut zstd_dec: Option[std.zstd.Decoder],
 ) -> Result[List[RecordBatch], WireError] {
     let total = list.len(data)
     let mut pos = 0u64
     let mut out: List[RecordBatch] = list.new()
-    let mut raw_records: Bytes = list.new()
-    let mut zstd_dec: Option[std.zstd.Decoder] = None
     while pos < total {
         let rem = total - pos
         if rem < 12 {
@@ -971,6 +1003,16 @@ pub fn decode_record_batches(
         )
     }
     Ok(take out)
+}
+
+pub fn decode_record_batches(
+    data: View[Bytes],
+    max_output: u64,
+    allow_partial_tail: bool,
+) -> Result[List[RecordBatch], WireError] {
+    let mut raw_records: Bytes = list.new()
+    let mut zstd_dec: Option[std.zstd.Decoder] = None
+    decode_record_batches_with(data, max_output, allow_partial_tail, mut raw_records, mut zstd_dec)
 }
 
 pub fn encode_request_frame(
@@ -1361,6 +1403,51 @@ pub type ProducePartitionResp {
     log_append_time_ms: i64
 }
 
+pub fn write_produce_frame_prefix(
+    version: i16,
+    correlation_id: i32,
+    client_id: String,
+    acks: i16,
+    timeout_ms: i32,
+    topic: String,
+    partition: i32,
+    batch_len: u64,
+    mut out: Bytes,
+) {
+    let flex = version >= 9
+    list.reserve(mut out, 64 + string.byte_len(client_id) + string.byte_len(topic) + batch_len)
+    put_i32(mut out, 0i32)
+    put_i16(mut out, API_PRODUCE)
+    put_i16(mut out, version)
+    put_i32(mut out, correlation_id)
+    put_string(mut out, client_id)
+    if flex {
+        put_empty_tags(mut out)
+    }
+    put_flex_nullable_string(mut out, flex, None)
+    put_i16(mut out, acks)
+    put_i32(mut out, timeout_ms)
+    put_flex_array_len(mut out, flex, 1)
+    put_flex_string(mut out, flex, topic)
+    put_flex_array_len(mut out, flex, 1)
+    put_i32(mut out, partition)
+    if flex {
+        put_uvarint(mut out, batch_len + 1)
+    } else {
+        put_i32(mut out, int.truncate::[u64, i32](batch_len))
+    }
+}
+
+pub fn finish_produce_frame(version: i16, mut out: Bytes) {
+    if version >= 9 {
+        put_empty_tags(mut out)
+        put_empty_tags(mut out)
+        put_empty_tags(mut out)
+    }
+    let frame_len: u32 = int.truncate::[u64, u32](list.len(out) - 4)
+    list.set_word_be(mut out, 0, frame_len)
+}
+
 pub fn encode_produce_request(
     version: i16,
     acks: i16,
@@ -1503,17 +1590,27 @@ pub fn encode_fetch_request(
     take body
 }
 
-pub fn decode_fetch_response(
+pub type FetchPartitionSpan {
+    topic: String,
+    partition: i32,
+    error_code: i16,
+    high_watermark: i64,
+    records_lo: u64,
+    records_hi: u64,
+    has_records: bool
+}
+
+pub fn decode_fetch_response_spans(
     version: i16,
     data: View[Bytes],
     mut pos: u64,
-) -> Result[(i16, List[FetchPartitionResp]), WireError] {
+) -> Result[(i16, List[FetchPartitionSpan]), WireError] {
     let flex = version >= 12
     let _throttle = read_i32(data, mut pos)?
     let top_err = read_i16(data, mut pos)?
     let _session_id = read_i32(data, mut pos)?
     let tcount = read_flex_array_len(data, mut pos, flex)?
-    let mut out: List[FetchPartitionResp] = list.new()
+    let mut out: List[FetchPartitionSpan] = list.new()
     for _ in 0u64 .. tcount {
         let tname = read_flex_string(data, mut pos, flex)?
         let pcount = read_flex_array_len(data, mut pos, flex)?
@@ -1534,22 +1631,48 @@ pub fn decode_fetch_response(
             if version >= 11 {
                 let _pref = read_i32(data, mut pos)?
             }
-            let recs = if flex {
-                read_compact_nullable_bytes(data, mut pos)?
+            let (has_recs, rlo, rhi) = if flex {
+                let raw = read_uvarint32(data, mut pos)?
+                if raw == 0 {
+                    (false, 0u64, 0u64)
+                } else {
+                    let ulen: u64 = int.widen(raw - 1)
+                    if ulen > list.len(data) - pos {
+                        return Error(Truncated)
+                    }
+                    let lo = pos
+                    pos += ulen
+                    (true, lo, pos)
+                }
             } else {
-                read_nullable_bytes(data, mut pos)?
+                let len = read_i32(data, mut pos)?
+                if len == -1 {
+                    (false, 0u64, 0u64)
+                } else if len < -1 {
+                    return Error(BadFrame)
+                } else {
+                    let ulen: u64 = int.widen(int.truncate::[i32, u32](len))
+                    if ulen > list.len(data) - pos {
+                        return Error(Truncated)
+                    }
+                    let lo = pos
+                    pos += ulen
+                    (true, lo, pos)
+                }
             }
             if flex {
                 skip_tags(data, mut pos)?
             }
             list.push(
                 mut out,
-                FetchPartitionResp(
+                FetchPartitionSpan(
                     topic: clone(tname),
                     partition: pindex,
                     error_code: err,
                     high_watermark: hw,
-                    records: take recs,
+                    records_lo: rlo,
+                    records_hi: rhi,
+                    has_records: has_recs,
                 ),
             )
         }
@@ -1559,6 +1682,33 @@ pub fn decode_fetch_response(
     }
     if flex {
         skip_tags(data, mut pos)?
+    }
+    Ok((top_err, take out))
+}
+
+pub fn decode_fetch_response(
+    version: i16,
+    data: View[Bytes],
+    mut pos: u64,
+) -> Result[(i16, List[FetchPartitionResp]), WireError] {
+    let (top_err, spans) = decode_fetch_response_spans(version, data, mut pos)?
+    let mut out: List[FetchPartitionResp] = list.with_capacity(list.len(spans))
+    for i in 0u64 .. list.len(spans) {
+        let recs: Option[Bytes] = if spans[i].has_records {
+            Some(clone(list.slice(data, spans[i].records_lo, spans[i].records_hi)))
+        } else {
+            None
+        }
+        list.push(
+            mut out,
+            FetchPartitionResp(
+                topic: clone(spans[i].topic),
+                partition: spans[i].partition,
+                error_code: spans[i].error_code,
+                high_watermark: spans[i].high_watermark,
+                records: take recs,
+            ),
+        )
     }
     Ok((top_err, take out))
 }

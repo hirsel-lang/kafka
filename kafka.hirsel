@@ -93,7 +93,14 @@ pub opaque resource type Client {
     producer_id: i64,
     producer_epoch: i16,
     sequences: Map[String, i32],
-    next_corr_id: i32
+    next_corr_id: i32,
+    tx_buf: Bytes,
+    rx_buf: Bytes,
+    batch_buf: Bytes,
+    scratch_raw: Bytes,
+    lz4_scratch: Bytes,
+    zstd_enc: Option[std.zstd.Encoder],
+    zstd_dec: Option[std.zstd.Decoder]
 }
 
 fn to_wire_compression(c: Compression) -> wire.Compression noalloc {
@@ -254,6 +261,20 @@ fn pick_version(
     Error(UnsupportedApi(api_key))
 }
 
+fn send_raw_frame(
+    mut tx: WriteHalf,
+    frame: View[Bytes],
+    until: Until,
+) -> Result[(), KafkaError] waits {
+    match std.net.send_all(mut tx, frame, b"", until) {
+        Ok(()) => Ok(()),
+        Error(se) => match se.cause {
+            std.net.Network(e) => Error(map_net_error(e)),
+            std.net.ShortWrite => Error(Net(Reset)),
+        },
+    }
+}
+
 fn send_frame(
     mut tx: WriteHalf,
     api_key: i16,
@@ -265,29 +286,25 @@ fn send_frame(
     until: Until,
 ) -> Result[(), KafkaError] waits {
     let frame = wire.encode_request_frame(api_key, api_version, corr_id, client_id, req_flex, body)
-    match std.net.send_all(mut tx, frame, b"", until) {
-        Ok(()) => Ok(()),
-        Error(se) => match se.cause {
-            std.net.Network(e) => Error(map_net_error(e)),
-            std.net.ShortWrite => Error(Net(Reset)),
-        },
-    }
+    send_raw_frame(mut tx, view frame, until)
 }
 
-fn recv_frame(
+fn recv_frame_into(
     mut rx: ReadHalf,
     expected_corr_id: i32,
     resp_flex: bool,
+    mut payload: Bytes,
     until: Until,
-) -> Result[(Bytes, u64), KafkaError] waits {
-    let mut len_buf: Bytes = list.with_capacity(4)
-    match std.net.read_exact_to(mut rx, mut len_buf, 4, until) {
+) -> Result[u64, KafkaError] waits {
+    list.clear(mut payload)
+    list.reserve(mut payload, 4)
+    match std.net.read_exact_to(mut rx, mut payload, 4, until) {
         Ok(std.net.Complete) => {},
         Ok(std.net.EmptyEof | std.net.ShortEof) => return Error(Net(Reset)),
         Error(e) => return Error(map_net_error(e)),
     }
     let mut lpos = 0u64
-    let frame_len = match wire.read_i32(view len_buf, mut lpos) {
+    let frame_len = match wire.read_i32(view payload, mut lpos) {
         Ok(v) => v,
         Error(e) => return Error(map_wire_error(e)),
     }
@@ -298,7 +315,8 @@ fn recv_frame(
     if flen > wire.MAX_FRAME_SIZE {
         return Error(MessageTooLarge)
     }
-    let mut payload: Bytes = list.with_capacity(flen)
+    list.clear(mut payload)
+    list.reserve(mut payload, flen)
     match std.net.read_exact_to(mut rx, mut payload, flen, until) {
         Ok(std.net.Complete) => {},
         Ok(std.net.EmptyEof | std.net.ShortEof) => return Error(Net(Reset)),
@@ -312,6 +330,17 @@ fn recv_frame(
     if got_corr != expected_corr_id {
         return Error(Wire(wire.BadFrame))
     }
+    Ok(pos)
+}
+
+fn recv_frame(
+    mut rx: ReadHalf,
+    expected_corr_id: i32,
+    resp_flex: bool,
+    until: Until,
+) -> Result[(Bytes, u64), KafkaError] waits {
+    let mut payload: Bytes = list.new()
+    let pos = recv_frame_into(mut rx, expected_corr_id, resp_flex, mut payload, until)?
     Ok((take payload, pos))
 }
 
@@ -802,7 +831,7 @@ fn ensure_producer_id(mut c: Client, until: Until) -> Result[(), KafkaError] wai
     }
     let mut attempt = 0u32
     let mut last_err: KafkaError = Net(Reset)
-    while attempt < 2 {
+    while attempt < 6 {
         attempt += 1
         let idx = ensure_any_conn(mut c, until)?
         let node_id = c.conns[idx].node_id
@@ -832,6 +861,12 @@ fn ensure_producer_id(mut c: Client, until: Until) -> Result[(), KafkaError] wai
                 let resp = match wire.decode_init_producer_id_response(ver, view buf, mut pos) {
                     Ok(r) => r,
                     Error(e) => return Error(map_wire_error(e)),
+                }
+                if resp.error_code == wire.ERR_COORDINATOR_LOAD_IN_PROGRESS
+                    || resp.error_code == wire.ERR_COORDINATOR_NOT_AVAILABLE {
+                    last_err = map_protocol_error(resp.error_code)
+                    std.clock.sleep_ns(c.clock, 50000000u64)
+                    continue
                 }
                 if resp.error_code != wire.ERR_NONE {
                     return Error(map_protocol_error(resp.error_code))
@@ -913,6 +948,13 @@ pub fn connect(
         producer_epoch: -1i16,
         sequences: map.new(),
         next_corr_id: next_corr,
+        tx_buf: list.new(),
+        rx_buf: list.new(),
+        batch_buf: list.new(),
+        scratch_raw: list.new(),
+        lz4_scratch: list.new(),
+        zstd_enc: None,
+        zstd_dec: None,
     ) {
         Ok(take cl) => take cl,
         Error((cap, _)) => return Error(Capacity(cap)),
@@ -924,7 +966,7 @@ pub fn connect(
 type PartitionBatchGroup {
     topic: String,
     partition: i32,
-    records: List[wire.BatchRecord],
+    indices: List[u64],
     base_ts: i64
 }
 
@@ -949,51 +991,50 @@ pub fn produce(
     }
     let mut groups: List[PartitionBatchGroup] = list.new()
     let mut group_idx: Map[String, u64] = map.new()
+    let mut last_gi = 0u64
+    let mut has_last = false
     for i in 0u64 .. total {
         let part = match records[i].partition {
             Some(p) => p,
             None => 0i32,
         }
-        let pk = partition_key(records[i].topic, part)
-        let gi = match map.get(group_idx, pk) {
-            Some(existing) => existing,
-            None => {
-                let idx = list.len(groups)
-                map.insert(mut group_idx, take pk, idx)
-                let base_ts = if records[i].timestamp_ms > 0 {
-                    records[i].timestamp_ms
-                } else {
-                    int.truncate::[u64, i64](host.wall_ms(c.clock))
-                }
-                list.push(
-                    mut groups,
-                    PartitionBatchGroup(
-                        topic: clone(records[i].topic),
-                        partition: part,
-                        records: list.new(),
-                        base_ts: base_ts,
-                    ),
-                )
-                idx
-            },
-        }
-        let rec_ts = if records[i].timestamp_ms > 0 {
-            records[i].timestamp_ms
+        let gi = if has_last
+            && groups[last_gi].partition == part
+            && groups[last_gi].topic == records[i].topic {
+            last_gi
         } else {
-            groups[gi].base_ts
+            let pk = partition_key(records[i].topic, part)
+            match map.get(group_idx, pk) {
+                Some(existing) => existing,
+                None => {
+                    let idx = list.len(groups)
+                    map.insert(mut group_idx, take pk, idx)
+                    let base_ts = if records[i].timestamp_ms > 0 {
+                        records[i].timestamp_ms
+                    } else {
+                        int.truncate::[u64, i64](host.wall_ms(c.clock))
+                    }
+                    let cap = if idx == 0 {
+                        total
+                    } else {
+                        8u64
+                    }
+                    list.push(
+                        mut groups,
+                        PartitionBatchGroup(
+                            topic: clone(records[i].topic),
+                            partition: part,
+                            indices: list.with_capacity(cap),
+                            base_ts: base_ts,
+                        ),
+                    )
+                    idx
+                },
+            }
         }
-        let offset_delta: i32 = int.truncate::[u64, i32](list.len(groups[gi].records))
-        let ts_delta: i64 = int.wrapping_sub(rec_ts, groups[gi].base_ts)
-        list.push(
-            mut groups[gi].records,
-            wire.BatchRecord(
-                offset_delta: offset_delta,
-                timestamp_delta: ts_delta,
-                key: clone(records[i].key),
-                value: clone(records[i].value),
-                headers: clone(records[i].headers),
-            ),
-        )
+        last_gi = gi
+        has_last = true
+        list.push(mut groups[gi].indices, i)
     }
     let wcomp = to_wire_compression(comp)
     let timeout_ms: i32 = if c.cfg.request_timeout_ms == 0 {
@@ -1006,7 +1047,7 @@ pub fn produce(
         let topic = clone(groups[gi].topic)
         let part = groups[gi].partition
         let base_ts = groups[gi].base_ts
-        let rec_count = list.len(groups[gi].records)
+        let rec_count = list.len(groups[gi].indices)
         let pk = partition_key(topic, part)
         let (pid, epoch, base_seq) = if acks == AcksNone {
             (-1i64, -1i16, -1i32)
@@ -1017,20 +1058,81 @@ pub fn produce(
             }
             (c.producer_id, c.producer_epoch, seq)
         }
-        let mut batch_bytes: Bytes = list.new()
-        if let Error(
-            we,
-        ) = wire.encode_record_batch(
-            0i64,
-            wcomp,
-            pid,
-            epoch,
-            base_seq,
-            base_ts,
-            view groups[gi].records,
-            mut batch_bytes,
-        ) {
-            return Error(map_wire_error(we))
+        let mut raw_len = 0u64
+        let mut max_ts = base_ts
+        let mut last_offset_delta: i32 = 0
+        for j in 0u64 .. rec_count {
+            let idx = groups[gi].indices[j]
+            let rec_ts = if records[idx].timestamp_ms > 0 {
+                records[idx].timestamp_ms
+            } else {
+                base_ts
+            }
+            if j == 0 || rec_ts > max_ts {
+                max_ts = rec_ts
+            }
+            let off_delta: i32 = int.truncate::[u64, i32](j)
+            last_offset_delta = off_delta
+            let ts_delta: i64 = int.wrapping_sub(rec_ts, base_ts)
+            let blen = wire.record_body_len(
+                ts_delta,
+                off_delta,
+                records[idx].key,
+                records[idx].value,
+                records[idx].headers,
+            )
+            raw_len += wire.zigzag32_len(int.truncate::[u64, i32](blen)) + blen
+        }
+        let batch_len = if let wire.None = wcomp {
+            61 + raw_len
+        } else {
+            list.clear(mut c.scratch_raw)
+            list.reserve(mut c.scratch_raw, raw_len)
+            for j in 0u64 .. rec_count {
+                let idx = groups[gi].indices[j]
+                let rec_ts = if records[idx].timestamp_ms > 0 {
+                    records[idx].timestamp_ms
+                } else {
+                    base_ts
+                }
+                let off_delta: i32 = int.truncate::[u64, i32](j)
+                let ts_delta: i64 = int.wrapping_sub(rec_ts, base_ts)
+                wire.write_batch_record(
+                    mut c.scratch_raw,
+                    ts_delta,
+                    off_delta,
+                    records[idx].key,
+                    records[idx].value,
+                    records[idx].headers,
+                )
+            }
+            list.clear(mut c.batch_buf)
+            list.reserve(mut c.batch_buf, 61 + raw_len / 2 + 64)
+            wire.begin_record_batch_header(
+                mut c.batch_buf,
+                0i64,
+                wcomp,
+                last_offset_delta,
+                base_ts,
+                max_ts,
+                pid,
+                epoch,
+                base_seq,
+                rec_count,
+            )
+            if let Error(
+                we,
+            ) = wire.compress_payload_with(
+                wcomp,
+                view c.scratch_raw,
+                mut c.batch_buf,
+                mut c.lz4_scratch,
+                mut c.zstd_enc,
+            ) {
+                return Error(map_wire_error(we))
+            }
+            wire.finish_record_batch(mut c.batch_buf, 0)
+            list.len(c.batch_buf)
         }
         let mut attempt = 0u32
         let mut done = false
@@ -1048,35 +1150,59 @@ pub fn produce(
             }
             let ver = pick_version(view c.conns[conn_idx].apis, wire.API_PRODUCE, 7i16, 9i16)?
             let flex = ver >= 9i16
-            let req_topics: List[
-                wire.ProduceTopicReq,
-            ] = [
-                wire.ProduceTopicReq(
-                    topic: clone(topic),
-                    partitions: [
-                        wire.ProducePartitionReq(partition: part, batch_bytes: clone(batch_bytes)),
-                    ],
-                ),
-            ]
-            let req_body = wire.encode_produce_request(
-                ver,
-                acks_code(acks),
-                timeout_ms,
-                view req_topics,
-            )
             let cid = c.next_corr_id
             c.next_corr_id = int.wrapping_add(c.next_corr_id, 1i32)
+            list.clear(mut c.tx_buf)
+            wire.write_produce_frame_prefix(
+                ver,
+                cid,
+                c.cfg.client_id,
+                acks_code(acks),
+                timeout_ms,
+                topic,
+                part,
+                batch_len,
+                mut c.tx_buf,
+            )
+            if let wire.None = wcomp {
+                let batch_start = list.len(c.tx_buf)
+                wire.begin_record_batch_header(
+                    mut c.tx_buf,
+                    0i64,
+                    wcomp,
+                    last_offset_delta,
+                    base_ts,
+                    max_ts,
+                    pid,
+                    epoch,
+                    base_seq,
+                    rec_count,
+                )
+                for j in 0u64 .. rec_count {
+                    let idx = groups[gi].indices[j]
+                    let rec_ts = if records[idx].timestamp_ms > 0 {
+                        records[idx].timestamp_ms
+                    } else {
+                        base_ts
+                    }
+                    let off_delta: i32 = int.truncate::[u64, i32](j)
+                    let ts_delta: i64 = int.wrapping_sub(rec_ts, base_ts)
+                    wire.write_batch_record(
+                        mut c.tx_buf,
+                        ts_delta,
+                        off_delta,
+                        records[idx].key,
+                        records[idx].value,
+                        records[idx].headers,
+                    )
+                }
+                wire.finish_record_batch(mut c.tx_buf, batch_start)
+            } else {
+                list.append(mut c.tx_buf, view c.batch_buf)
+            }
+            wire.finish_produce_frame(ver, mut c.tx_buf)
             if acks == AcksNone {
-                match send_frame(
-                    mut c.conns[conn_idx].tx,
-                    wire.API_PRODUCE,
-                    ver,
-                    cid,
-                    c.cfg.client_id,
-                    flex,
-                    view req_body,
-                    until,
-                ) {
+                match send_raw_frame(mut c.conns[conn_idx].tx, view c.tx_buf, until) {
                     Ok(()) => {
                         list.push(
                             mut acks_out,
@@ -1096,20 +1222,20 @@ pub fn produce(
                     },
                 }
             } else {
-                match conn_rpc(
-                    mut c.conns[conn_idx],
-                    wire.API_PRODUCE,
-                    ver,
-                    flex,
-                    flex,
-                    cid,
-                    c.cfg.client_id,
-                    view req_body,
-                    until,
-                ) {
-                    Ok((buf, pos0)) => {
+                let rpc_res = match send_raw_frame(mut c.conns[conn_idx].tx, view c.tx_buf, until) {
+                    Ok(
+                        (),
+                    ) => recv_frame_into(mut c.conns[conn_idx].rx, cid, flex, mut c.rx_buf, until),
+                    Error(take e) => Error(take e),
+                }
+                match rpc_res {
+                    Ok(pos0) => {
                         let mut pos = pos0
-                        let resps = match wire.decode_produce_response(ver, view buf, mut pos) {
+                        let resps = match wire.decode_produce_response(
+                            ver,
+                            view c.rx_buf,
+                            mut pos,
+                        ) {
                             Ok(r) => r,
                             Error(e) => return Error(map_wire_error(e)),
                         }
@@ -1210,20 +1336,26 @@ pub fn fetch(
         )
         let cid = c.next_corr_id
         c.next_corr_id = int.wrapping_add(c.next_corr_id, 1i32)
-        match conn_rpc(
-            mut c.conns[conn_idx],
+        let rpc_res = match send_frame(
+            mut c.conns[conn_idx].tx,
             wire.API_FETCH,
             ver,
-            flex,
-            flex,
             cid,
             c.cfg.client_id,
+            flex,
             view body,
             until,
         ) {
-            Ok((buf, pos0)) => {
+            Ok(()) => recv_frame_into(mut c.conns[conn_idx].rx, cid, flex, mut c.rx_buf, until),
+            Error(take e) => Error(take e),
+        }
+        match rpc_res {
+            Ok(pos0) => {
                 let mut pos = pos0
-                let (top_err, parts) = match wire.decode_fetch_response(ver, view buf, mut pos) {
+                let (
+                    top_err,
+                    parts,
+                ) = match wire.decode_fetch_response_spans(ver, view c.rx_buf, mut pos) {
                     Ok(r) => r,
                     Error(e) => return Error(map_wire_error(e)),
                 }
@@ -1244,44 +1376,74 @@ pub fn fetch(
                 if pr.error_code != wire.ERR_NONE {
                     return Error(map_protocol_error(pr.error_code))
                 }
-                let mut out: List[FetchRecord] = list.new()
-                if let Some(raw) = pr.records {
-                    let max_out = order.max(int.widen(max_bytes) * 8, wire.MAX_FRAME_SIZE)
-                    let batches = match wire.decode_record_batches(view raw, max_out, true) {
-                        Ok(bs) => bs,
-                        Error(e) => return Error(map_wire_error(e)),
+                if !pr.has_records {
+                    return Ok(list.new())
+                }
+                let max_out = order.max(int.widen(max_bytes) * 8, wire.MAX_FRAME_SIZE)
+                let mut batches = match wire.decode_record_batches_with(
+                    list.slice(c.rx_buf, pr.records_lo, pr.records_hi),
+                    max_out,
+                    true,
+                    mut c.scratch_raw,
+                    mut c.zstd_dec,
+                ) {
+                    Ok(take bs) => take bs,
+                    Error(e) => return Error(map_wire_error(e)),
+                }
+                let mut total_recs = 0u64
+                for bi in 0u64 .. list.len(batches) {
+                    if !batches[bi].is_control {
+                        total_recs += list.len(batches[bi].records)
                     }
-                    for bi in 0u64 .. list.len(batches) {
-                        if batches[bi].is_control {
+                }
+                let mut out: List[FetchRecord] = list.with_capacity(total_recs)
+                for bi in 0u64 .. list.len(batches) {
+                    if batches[bi].is_control {
+                        continue
+                    }
+                    let base_off = batches[bi].base_offset
+                    let base_ts = batches[bi].base_timestamp
+                    let rcount = list.len(batches[bi].records)
+                    for ri in 0u64 .. rcount {
+                        let abs_off = int.wrapping_add(
+                            base_off,
+                            int.widen(batches[bi].records[ri].offset_delta),
+                        )
+                        if abs_off < offset {
                             continue
                         }
-                        let base_off = batches[bi].base_offset
-                        let base_ts = batches[bi].base_timestamp
-                        for ri in 0u64 .. list.len(batches[bi].records) {
-                            let abs_off = int.wrapping_add(
-                                base_off,
-                                int.widen(batches[bi].records[ri].offset_delta),
-                            )
-                            if abs_off < offset {
-                                continue
-                            }
-                            let abs_ts = int.wrapping_add(
-                                base_ts,
-                                batches[bi].records[ri].timestamp_delta,
-                            )
-                            list.push(
-                                mut out,
-                                FetchRecord(
-                                    topic: clone(topic),
-                                    partition: partition,
-                                    offset: abs_off,
-                                    timestamp_ms: abs_ts,
-                                    key: clone(batches[bi].records[ri].key),
-                                    value: clone(batches[bi].records[ri].value),
-                                    headers: clone(batches[bi].records[ri].headers),
-                                ),
-                            )
-                        }
+                        let abs_ts = int.wrapping_add(
+                            base_ts,
+                            batches[bi].records[ri].timestamp_delta,
+                        )
+                        let wire.BatchRecord(
+                            key: take rec_key,
+                            value: take rec_val,
+                            headers: take rec_hdrs,
+                            ..,
+                        ) = list.set(
+                            mut batches[bi].records,
+                            ri,
+                            wire.BatchRecord(
+                                offset_delta: 0i32,
+                                timestamp_delta: 0i64,
+                                key: None,
+                                value: None,
+                                headers: list.new(),
+                            ),
+                        )
+                        list.push(
+                            mut out,
+                            FetchRecord(
+                                topic: clone(topic),
+                                partition: partition,
+                                offset: abs_off,
+                                timestamp_ms: abs_ts,
+                                key: take rec_key,
+                                value: take rec_val,
+                                headers: take rec_hdrs,
+                            ),
+                        )
                     }
                 }
                 return Ok(take out)
