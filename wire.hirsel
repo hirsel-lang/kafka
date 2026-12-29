@@ -927,6 +927,39 @@ fn decode_record_list(
     Ok(take recs)
 }
 
+pub fn estimate_batch_records(data: View[Bytes]) -> u64 noalloc {
+    let total = list.len(data)
+    let mut pos = 0u64
+    let mut sum = 0u64
+    while pos + 61 <= total {
+        let blen_u: u32 = list.word_be(data, pos + 8)
+        let blen_i: i32 = int.truncate::[u32, i32](blen_u)
+        if blen_i < 49 {
+            break
+        }
+        let blen: u64 = int.widen(blen_u)
+        let next = pos + 12 + blen
+        if next > total {
+            break
+        }
+        if data[pos + 16] == 2u8 {
+            let attrs: u16 = list.word_be(data, pos + 21)
+            if (attrs & 0x20u16) == 0 {
+                let rc_u: u32 = list.word_be(data, pos + 57)
+                let rc_i: i32 = int.truncate::[u32, i32](rc_u)
+                if rc_i > 0 {
+                    let rc: u64 = int.widen(rc_u)
+                    if rc <= MAX_RECORDS_PER_BATCH && sum <= MAX_RECORDS_PER_BATCH - rc {
+                        sum += rc
+                    }
+                }
+            }
+        }
+        pos = next
+    }
+    sum
+}
+
 pub type DecodedBatchHeader {
     base_offset: i64,
     partition_leader_epoch: i32,

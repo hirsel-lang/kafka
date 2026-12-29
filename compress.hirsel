@@ -81,7 +81,9 @@ const LZ4_HEADER_CHECKSUM: u8 = 0xa7u8
 
 const LZ4_BLOCK_SIZE: u64 = 65536
 
-const ZSTD_REUSE_WINDOW_LOG: u8 = 20
+const ZSTD_REUSE_WINDOW_LOG: u8 = 22
+
+const ZSTD_REUSE_MAX_WINDOW: u64 = 4194304
 
 const ZSTD_REUSE_MAX_BYTES: u64 = 1048576
 
@@ -415,35 +417,52 @@ fn decompress_zstd_reusable(
         if hdr.window > 8388608 {
             return Error(OutputLimit)
         }
-        if let Some(cs) = hdr.content_size {
-            if cs > max_output {
-                return Error(OutputLimit)
-            }
-            if cs <= ZSTD_REUSE_MAX_BYTES
-                && hdr.window <= ZSTD_REUSE_MAX_BYTES
-                && list.len(data) <= ZSTD_REUSE_MAX_BYTES
-                && option.is_none(hdr.dictionary_id) {
-                if option.is_none(zstd_dec) {
-                    if let Ok(
-                        take d,
-                    ) = std.zstd.try_decoder(
-                        ZSTD_REUSE_WINDOW_LOG,
-                        ZSTD_REUSE_MAX_BYTES,
-                        ZSTD_REUSE_MAX_BYTES,
-                    ) {
-                        zstd_dec = Some(take d)
-                    }
+        let known_ok = match hdr.content_size {
+            Some(cs) => {
+                if cs > max_output {
+                    return Error(OutputLimit)
                 }
-                if let Some(mut d) = zstd_dec {
-                    list.reserve(mut out, cs)
-                    std.zstd.reset_decoder(mut d, cs)
-                    match std.zstd.decode_frame(mut d, mut out, data) {
-                        Ok(()) => return Ok(()),
-                        Error(e) => {
-                            list.truncate(mut out, start)
+                cs <= ZSTD_REUSE_MAX_BYTES
+            },
+            None => true,
+        }
+        if known_ok
+            && hdr.window <= ZSTD_REUSE_MAX_WINDOW
+            && list.len(data) <= ZSTD_REUSE_MAX_BYTES
+            && option.is_none(hdr.dictionary_id) {
+            if option.is_none(zstd_dec) {
+                if let Ok(
+                    take d,
+                ) = std.zstd.try_decoder(
+                    ZSTD_REUSE_WINDOW_LOG,
+                    ZSTD_REUSE_MAX_BYTES,
+                    ZSTD_REUSE_MAX_BYTES,
+                ) {
+                    zstd_dec = Some(take d)
+                }
+            }
+            if let Some(mut d) = zstd_dec {
+                let limit = match hdr.content_size {
+                    Some(cs) => cs,
+                    None => order.min(max_output, ZSTD_REUSE_MAX_BYTES),
+                }
+                list.reserve(mut out, limit)
+                std.zstd.reset_decoder(mut d, limit)
+                match std.zstd.decode_frame(mut d, mut out, data) {
+                    Ok(()) => return Ok(()),
+                    Error(e) => {
+                        list.truncate(mut out, start)
+                        if let std.zstd.Data(std.zstd.TooLarge) = e {
+                            if option.is_none(hdr.content_size)
+                                && max_output > ZSTD_REUSE_MAX_BYTES {
+                                // Streaming frame exceeded reusable buffer; fall back to std.zstd.decode.
+                            } else {
+                                return Error(OutputLimit)
+                            }
+                        } else {
                             return Error(map_zstd_error(e))
-                        },
-                    }
+                        }
+                    },
                 }
             }
         }
