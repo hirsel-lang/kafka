@@ -302,11 +302,17 @@ fn decompress_lz4_frame(
         return Error(BadCrc)
     }
     at += 1
-    match declared_size {
-        Some(sz) => list.reserve(mut out, sz),
+    let wire_cap = order.min(int.saturating_add(int.saturating_mul(total, 16), 4096), max_output)
+    let init_cap = match declared_size {
+        Some(sz) => order.min(sz, wire_cap),
         None => if total > 11 {
-            list.reserve(mut out, order.min(total * 3, max_output))
+            order.min(int.saturating_mul(total, 3), max_output)
+        } else {
+            0u64
         },
+    }
+    if init_cap > 0 {
+        list.reserve(mut out, init_cap)
     }
     loop {
         if total - at < 4 {
@@ -417,12 +423,13 @@ fn decompress_zstd_reusable(
         if hdr.window > 8388608 {
             return Error(OutputLimit)
         }
+        let wire_cap = int.saturating_add(int.saturating_mul(list.len(data), 16), 4096)
         let known_ok = match hdr.content_size {
             Some(cs) => {
                 if cs > max_output {
                     return Error(OutputLimit)
                 }
-                cs <= ZSTD_REUSE_MAX_BYTES
+                cs <= ZSTD_REUSE_MAX_BYTES && cs <= wire_cap
             },
             None => true,
         }
@@ -444,7 +451,7 @@ fn decompress_zstd_reusable(
             if let Some(mut d) = zstd_dec {
                 let limit = match hdr.content_size {
                     Some(cs) => cs,
-                    None => order.min(max_output, ZSTD_REUSE_MAX_BYTES),
+                    None => order.min(order.min(max_output, ZSTD_REUSE_MAX_BYTES), wire_cap),
                 }
                 list.reserve(mut out, limit)
                 std.zstd.reset_decoder(mut d, limit)
@@ -453,9 +460,8 @@ fn decompress_zstd_reusable(
                     Error(e) => {
                         list.truncate(mut out, start)
                         if let std.zstd.Data(std.zstd.TooLarge) = e {
-                            if option.is_none(hdr.content_size)
-                                && max_output > ZSTD_REUSE_MAX_BYTES {
-                                // Streaming frame exceeded reusable buffer; fall back to std.zstd.decode.
+                            if option.is_none(hdr.content_size) && limit < max_output {
+                                // Streaming frame exceeded initial cap; fall back to block-by-block decode.
                             } else {
                                 return Error(OutputLimit)
                             }

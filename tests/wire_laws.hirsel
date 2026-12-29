@@ -255,6 +255,9 @@ fn malformed_frame_and_avro_bounds() {
 
     let mut neg_rec: Bytes = list.new()
     wire.put_zigzag32(mut neg_rec, -5i32)
+    for _ in 0u32 .. 6 {
+        list.push(mut neg_rec, 0u8)
+    }
     let mut body: Bytes = list.new()
     wire.put_i16(mut body, 0i16)
     wire.put_i32(mut body, 0i32)
@@ -311,6 +314,115 @@ fn malformed_frame_and_avro_bounds() {
     let mut trunc_count: Bytes = list.new()
     wire.put_zigzag64(mut trunc_count, 5000i64)
     if let Error(avro.Truncated) = avro.decode(arr_schema, arr_schema, view trunc_count) {} else {
+        assert(false)
+    }
+
+    let mut huge_arr_bomb: Bytes = list.new()
+    wire.put_zigzag64(mut huge_arr_bomb, 1048576i64)
+    let arr_bomb_res = bound bytes 262144 {
+        avro.decode(arr_schema, arr_schema, view huge_arr_bomb)
+    }
+    if let Ok(Error(avro.Truncated)) = arr_bomb_res {} else {
+        assert(false)
+    }
+
+    let map_schema = avro.map_schema(avro.Int)
+    let map_bomb_res = bound bytes 262144 {
+        avro.decode(map_schema, map_schema, view huge_arr_bomb)
+    }
+    if let Ok(Error(avro.Truncated)) = map_bomb_res {} else {
+        assert(false)
+    }
+
+    let dbl_arr = avro.array_schema(avro.Double)
+    let mut dbl_short: Bytes = list.new()
+    wire.put_zigzag64(mut dbl_short, 2i64)
+    for _ in 0u32 .. 8 {
+        list.push(mut dbl_short, 0u8)
+    }
+    if let Error(avro.Truncated) = avro.decode(dbl_arr, dbl_arr, view dbl_short) {} else {
+        assert(false)
+    }
+
+    let mut lz4_bomb: Bytes = list.new()
+    list.put_word_le(mut lz4_bomb, 0x184d2204u32)
+    list.push(mut lz4_bomb, 0x68u8)
+    list.push(mut lz4_bomb, 0x40u8)
+    list.put_word_le(mut lz4_bomb, 16777216u64)
+    let lz4_hc: u8 = int.truncate((wire.xxhash32(list.slice(lz4_bomb, 4, 14), 0u32) >> 8) & 0xff)
+    list.push(mut lz4_bomb, lz4_hc)
+    list.put_word_le(mut lz4_bomb, 0u32)
+    let lz4_bomb_res = bound bytes 262144 {
+        let mut sink: Bytes = list.new()
+        wire.decompress_payload(wire.Lz4, view lz4_bomb, 16777216, mut sink)
+    }
+    if let Ok(Error(wire.BadFrame)) = lz4_bomb_res {} else {
+        assert(false)
+    }
+
+    let mut hdr_short: Bytes = list.new()
+    wire.put_zigzag32(mut hdr_short, 14i32)
+    list.push(mut hdr_short, 0u8)
+    wire.put_zigzag64(mut hdr_short, 0i64)
+    wire.put_zigzag32(mut hdr_short, 0i32)
+    wire.put_zigzag32(mut hdr_short, -1i32)
+    wire.put_zigzag32(mut hdr_short, -1i32)
+    wire.put_zigzag32(mut hdr_short, 5i32)
+    for _ in 0u32 .. 8 {
+        list.push(mut hdr_short, 0u8)
+    }
+    let mut hdr_pos = 0u64
+    if let Error(wire.Truncated) = wire.decode_batch_record(view hdr_short, mut hdr_pos) {} else {
+        assert(false)
+    }
+
+    let mut api_bomb: Bytes = list.new()
+    wire.put_i16(mut api_bomb, 0i16)
+    wire.put_i32(mut api_bomb, 100000i32)
+    let mut api_pos = 0u64
+    let api_res = bound bytes 65536 {
+        wire.decode_api_versions_response(0i16, view api_bomb, mut api_pos)
+    }
+    if let Ok(Error(wire.Truncated)) = api_res {} else {
+        assert(false)
+    }
+
+    let mut meta_bomb: Bytes = list.new()
+    wire.put_i32(mut meta_bomb, 0i32)
+    wire.put_i32(mut meta_bomb, 100000i32)
+    let mut meta_pos = 0u64
+    let meta_res = bound bytes 65536 {
+        wire.decode_metadata_response(4i16, view meta_bomb, mut meta_pos)
+    }
+    if let Ok(Error(wire.Truncated)) = meta_res {} else {
+        assert(false)
+    }
+
+    let mut zstd_bomb: Bytes = list.new()
+    list.put_word_le(mut zstd_bomb, 0xfd2fb528u32)
+    list.push(mut zstd_bomb, 0x80u8)
+    list.push(mut zstd_bomb, 0x00u8)
+    list.put_word_le(mut zstd_bomb, 1048576u32)
+    let mut zstd_stream_bomb: Bytes = list.new()
+    list.put_word_le(mut zstd_stream_bomb, 0xfd2fb528u32)
+    list.push(mut zstd_stream_bomb, 0x00u8)
+    list.push(mut zstd_stream_bomb, 0x00u8)
+    let mut zd: Option[std.zstd.Decoder] = match std.zstd.try_decoder(22, 1048576, 1048576) {
+        Ok(take d) => Some(take d),
+        Error(_) => None,
+    }
+    let zstd_bomb_res = bound bytes 262144 {
+        let mut sink: Bytes = list.new()
+        wire.decompress_payload_with(wire.Zstd, view zstd_bomb, 16777216, mut sink, mut zd)
+    }
+    if let Ok(Error(wire.CompressionFailed)) = zstd_bomb_res {} else {
+        assert(false)
+    }
+    let zstd_stream_res = bound bytes 262144 {
+        let mut sink: Bytes = list.new()
+        wire.decompress_payload_with(wire.Zstd, view zstd_stream_bomb, 16777216, mut sink, mut zd)
+    }
+    if let Ok(Error(wire.CompressionFailed)) = zstd_stream_res {} else {
         assert(false)
     }
 

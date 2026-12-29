@@ -917,6 +917,102 @@ fn seq_error_broker_task(take listener: Listener, port_num: u16) waits {
             }
             let body = build_produce_resp_body(req.api_version, "orders", 0i32, err, -1i64)
             result.unwrap(send_broker_resp(mut tx, req.corr_id, req.api_version >= 9, view body))
+        } else if req.api_key == wire.API_FETCH {
+            let flex = req.api_version >= 12
+            let mut rpos = 0u64
+            let _ = result.unwrap(wire.read_i32(view req.body, mut rpos))
+            let _ = result.unwrap(wire.read_i32(view req.body, mut rpos))
+            let _ = result.unwrap(wire.read_i32(view req.body, mut rpos))
+            let _ = result.unwrap(wire.read_i32(view req.body, mut rpos))
+            let _ = result.unwrap(wire.read_i8(view req.body, mut rpos))
+            let _ = result.unwrap(wire.read_i32(view req.body, mut rpos))
+            let _ = result.unwrap(wire.read_i32(view req.body, mut rpos))
+            let _ = if flex {
+                result.unwrap(wire.read_compact_array_len(view req.body, mut rpos))
+            } else {
+                result.unwrap(wire.read_array_len(view req.body, mut rpos))
+            }
+            let _ = if flex {
+                result.unwrap(wire.read_compact_string(view req.body, mut rpos))
+            } else {
+                result.unwrap(wire.read_string(view req.body, mut rpos))
+            }
+            let _ = if flex {
+                result.unwrap(wire.read_compact_array_len(view req.body, mut rpos))
+            } else {
+                result.unwrap(wire.read_array_len(view req.body, mut rpos))
+            }
+            let _ = result.unwrap(wire.read_i32(view req.body, mut rpos))
+            if req.api_version >= 9 {
+                let _ = result.unwrap(wire.read_i32(view req.body, mut rpos))
+            }
+            let fetch_off = result.unwrap(wire.read_i64(view req.body, mut rpos))
+            if fetch_off == 3i64 {
+                let mut huge_len: Bytes = list.new()
+                wire.put_i32(mut huge_len, int.truncate::[u64, i32](wire.MAX_FRAME_SIZE))
+                let _ = std.net.send_all(mut tx, huge_len, b"", Never)
+                break
+            }
+            let mut batch: Bytes = list.new()
+            let (claimed_recs, extra_bytes, corrupt_crc) = if fetch_off == 0i64 {
+                (wire.MAX_RECORDS_PER_BATCH, 0u64, false)
+            } else if fetch_off == 1i64 {
+                (wire.MAX_RECORDS_PER_BATCH, 0u64, true)
+            } else {
+                (2u64, 7u64, false)
+            }
+            wire.begin_record_batch_header(
+                mut batch,
+                fetch_off,
+                wire.None,
+                0i32,
+                1700000000000i64,
+                1700000000000i64,
+                -1i64,
+                -1i16,
+                -1i32,
+                claimed_recs,
+            )
+            for _ in 0u64 .. extra_bytes {
+                list.push(mut batch, 0u8)
+            }
+            wire.finish_record_batch(mut batch, 0)
+            if corrupt_crc {
+                batch[17] ^= 0xffu8
+            }
+            let mut body: Bytes = list.new()
+            wire.put_i32(mut body, 0i32)
+            wire.put_i16(mut body, wire.ERR_NONE)
+            wire.put_i32(mut body, 0i32)
+            if flex {
+                wire.put_uvarint(mut body, 2)
+                wire.put_compact_string(mut body, "orders")
+                wire.put_uvarint(mut body, 2)
+            } else {
+                wire.put_i32(mut body, 1i32)
+                wire.put_string(mut body, "orders")
+                wire.put_i32(mut body, 1i32)
+            }
+            wire.put_i32(mut body, 0i32)
+            wire.put_i16(mut body, wire.ERR_NONE)
+            wire.put_i64(mut body, 10i64)
+            wire.put_i64(mut body, 10i64)
+            wire.put_i64(mut body, 0i64)
+            if flex {
+                wire.put_uvarint(mut body, 1)
+            } else {
+                wire.put_i32(mut body, 0i32)
+            }
+            wire.put_i32(mut body, -1i32)
+            if flex {
+                wire.put_compact_nullable_bytes(mut body, Some(view batch))
+                wire.put_empty_tags(mut body)
+                wire.put_empty_tags(mut body)
+                wire.put_empty_tags(mut body)
+            } else {
+                wire.put_nullable_bytes(mut body, Some(view batch))
+            }
+            result.unwrap(send_broker_resp(mut tx, req.corr_id, flex, view body))
         }
     }
     assert(produce_calls == 2)
@@ -964,6 +1060,34 @@ fn broker_idempotent_sequence_errors_surface_cleanly(tasks: Tasks) -> Result[(),
     ) = kafka.produce(mut client, kafka.AcksAll, kafka.None, rec, Never) {
         assert(code2 == wire.ERR_UNKNOWN_PRODUCER_ID)
     } else {
+        assert(false)
+    }
+
+    let bomb_valid_crc = bound bytes 524288 {
+        kafka.fetch(mut client, "orders", 0, 0i64, 65536u32, Never)
+    }
+    if let Ok(Error(kafka.Wire(wire.Truncated))) = bomb_valid_crc {} else {
+        assert(false)
+    }
+
+    let bomb_bad_crc = bound bytes 524288 {
+        kafka.fetch(mut client, "orders", 0, 1i64, 65536u32, Never)
+    }
+    if let Ok(Error(kafka.CorruptedBatch)) = bomb_bad_crc {} else {
+        assert(false)
+    }
+
+    let bomb_under_min = bound bytes 524288 {
+        kafka.fetch(mut client, "orders", 0, 2i64, 65536u32, Never)
+    }
+    if let Ok(Error(kafka.Wire(wire.Truncated))) = bomb_under_min {} else {
+        assert(false)
+    }
+
+    let bomb_frame_eof = bound bytes 524288 {
+        kafka.fetch(mut client, "orders", 0, 3i64, 65536u32, Never)
+    }
+    if let Ok(Error(kafka.Net(_))) = bomb_frame_eof {} else {
         assert(false)
     }
 

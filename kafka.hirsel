@@ -103,6 +103,25 @@ pub opaque resource type Client {
     zstd_dec: Option[std.zstd.Decoder]
 }
 
+const MAX_RETAINED_BUF_BYTES: u64 = 2097152
+
+const FRAME_READ_INITIAL_CHUNK: u64 = 65536
+
+fn trim_buf(mut buf: Bytes) {
+    if list.capacity(buf) > MAX_RETAINED_BUF_BYTES {
+        buf = list.new()
+    } else {
+        list.clear(mut buf)
+    }
+}
+
+fn trim_client_buffers(mut c: Client) {
+    trim_buf(mut c.tx_buf)
+    trim_buf(mut c.rx_buf)
+    trim_buf(mut c.batch_buf)
+    trim_buf(mut c.scratch_raw)
+}
+
 fn to_wire_compression(c: Compression) -> wire.Compression noalloc {
     match c {
         None => wire.None,
@@ -316,11 +335,23 @@ fn recv_frame_into(
         return Error(MessageTooLarge)
     }
     list.clear(mut payload)
-    list.reserve(mut payload, flen)
-    match std.net.read_exact_to(mut rx, mut payload, flen, until) {
-        Ok(std.net.Complete) => {},
-        Ok(std.net.EmptyEof | std.net.ShortEof) => return Error(Net(Reset)),
-        Error(e) => return Error(map_net_error(e)),
+    if flen <= FRAME_READ_INITIAL_CHUNK || flen <= list.capacity(payload) {
+        match std.net.read_exact_to(mut rx, mut payload, flen, until) {
+            Ok(std.net.Complete) => {},
+            Ok(std.net.EmptyEof | std.net.ShortEof) => return Error(Net(Reset)),
+            Error(e) => return Error(map_net_error(e)),
+        }
+    } else {
+        let mut target = FRAME_READ_INITIAL_CHUNK
+        while list.len(payload) < flen {
+            let next_end = order.min(flen, target)
+            match std.net.read_exact_to(mut rx, mut payload, next_end, until) {
+                Ok(std.net.Complete) => {},
+                Ok(std.net.EmptyEof | std.net.ShortEof) => return Error(Net(Reset)),
+                Error(e) => return Error(map_net_error(e)),
+            }
+            target = int.saturating_mul(next_end, 2)
+        }
     }
     let mut pos = 0u64
     let got_corr = match wire.decode_response_header(view payload, mut pos, resp_flex) {
@@ -1129,6 +1160,7 @@ pub fn produce(
                 mut c.lz4_scratch,
                 mut c.zstd_enc,
             ) {
+                trim_client_buffers(mut c)
                 return Error(map_wire_error(we))
             }
             wire.finish_record_batch(mut c.batch_buf, 0)
@@ -1287,9 +1319,11 @@ pub fn produce(
             }
         }
         if !done {
+            trim_client_buffers(mut c)
             return Error(last_err)
         }
     }
+    trim_client_buffers(mut c)
     Ok(take acks_out)
 }
 
@@ -1357,35 +1391,41 @@ pub fn fetch(
                     parts,
                 ) = match wire.decode_fetch_response_spans(ver, view c.rx_buf, mut pos) {
                     Ok(r) => r,
-                    Error(e) => return Error(map_wire_error(e)),
+                    Error(e) => {
+                        trim_buf(mut c.rx_buf)
+                        return Error(map_wire_error(e))
+                    },
                 }
                 if top_err != wire.ERR_NONE {
+                    trim_buf(mut c.rx_buf)
                     return Error(map_protocol_error(top_err))
                 }
                 if list.len(parts) == 0 {
+                    trim_buf(mut c.rx_buf)
                     return Ok(list.new())
                 }
                 let pr = parts[0]
                 if pr.error_code == wire.ERR_NOT_LEADER_OR_FOLLOWER
                     || pr.error_code == wire.ERR_UNKNOWN_TOPIC_OR_PARTITION {
+                    trim_buf(mut c.rx_buf)
                     last_err = map_protocol_error(pr.error_code)
                     let _ = map.remove(mut c.leaders, pk)
                     let _ = refresh_metadata(mut c, Some([clone(topic)]), until)
                     continue
                 }
                 if pr.error_code != wire.ERR_NONE {
+                    trim_buf(mut c.rx_buf)
                     return Error(map_protocol_error(pr.error_code))
                 }
                 if !pr.has_records {
+                    trim_buf(mut c.rx_buf)
                     return Ok(list.new())
                 }
                 let max_out = order.max(int.widen(max_bytes) * 8, wire.MAX_FRAME_SIZE)
                 let rec_slice = list.slice(c.rx_buf, pr.records_lo, pr.records_hi)
                 let mut bpos = 0u64
                 let mut has_batch = false
-                let mut out: List[
-                    FetchRecord,
-                ] = list.with_capacity(wire.estimate_batch_records(rec_slice))
+                let mut out: List[FetchRecord] = list.new()
                 loop {
                     let next_hdr = match wire.decode_next_batch_header(
                         rec_slice,
@@ -1396,7 +1436,11 @@ pub fn fetch(
                         mut c.zstd_dec,
                     ) {
                         Ok(h) => h,
-                        Error(e) => return Error(map_wire_error(e)),
+                        Error(e) => {
+                            trim_buf(mut c.rx_buf)
+                            trim_buf(mut c.scratch_raw)
+                            return Error(map_wire_error(e))
+                        },
                     }
                     let Some(hdr) = next_hdr else {
                         break
@@ -1411,9 +1455,12 @@ pub fn fetch(
                         list.slice(rec_slice, hdr.raw_lo, hdr.raw_hi)
                     }
                     if hdr.record_count > wire.MAX_RECORDS_PER_BATCH
-                        || hdr.record_count > list.len(raw_view) {
+                        || hdr.record_count > list.len(raw_view) / wire.MIN_RECORD_WIRE_BYTES {
+                        trim_buf(mut c.rx_buf)
+                        trim_buf(mut c.scratch_raw)
                         return Error(Wire(wire.Truncated))
                     }
+                    list.reserve(mut out, hdr.record_count)
                     let mut rpos = 0u64
                     for _ in 0u64 .. hdr.record_count {
                         let wire.BatchRecord(
@@ -1424,7 +1471,11 @@ pub fn fetch(
                             headers: take rec_hdrs,
                         ) = match wire.decode_batch_record(raw_view, mut rpos) {
                             Ok(take r) => take r,
-                            Error(e) => return Error(map_wire_error(e)),
+                            Error(e) => {
+                                trim_buf(mut c.rx_buf)
+                                trim_buf(mut c.scratch_raw)
+                                return Error(map_wire_error(e))
+                            },
                         }
                         let abs_off = int.wrapping_add(hdr.base_offset, int.widen(od))
                         if abs_off < offset {
@@ -1445,6 +1496,8 @@ pub fn fetch(
                         )
                     }
                 }
+                trim_buf(mut c.rx_buf)
+                trim_buf(mut c.scratch_raw)
                 return Ok(take out)
             },
             Error(take e) => {

@@ -2,6 +2,10 @@ pub const MAX_FRAME_SIZE: u64 = 16777216
 
 pub const MAX_RECORDS_PER_BATCH: u64 = 1048576
 
+pub const MIN_RECORD_WIRE_BYTES: u64 = 7
+
+const MIN_HEADER_WIRE_BYTES: u64 = 2
+
 pub const API_PRODUCE: i16 = 0
 
 pub const API_FETCH: i16 = 1
@@ -469,7 +473,11 @@ pub fn read_compact_nullable_bytes(
     Ok(Some(take out))
 }
 
-pub fn read_array_len(data: View[Bytes], mut pos: u64) -> Result[u64, WireError] noalloc {
+fn read_array_len_min(
+    data: View[Bytes],
+    mut pos: u64,
+    min_elem_bytes: u64,
+) -> Result[u64, WireError] noalloc {
     let len = read_i32(data, mut pos)?
     if len == -1 {
         return Ok(0)
@@ -478,22 +486,34 @@ pub fn read_array_len(data: View[Bytes], mut pos: u64) -> Result[u64, WireError]
         return Error(BadFrame)
     }
     let ulen: u64 = int.widen(int.truncate::[i32, u32](len))
-    if ulen > list.len(data) - pos {
+    if ulen > (list.len(data) - pos) / min_elem_bytes {
         return Error(Truncated)
     }
     Ok(ulen)
 }
 
-pub fn read_compact_array_len(data: View[Bytes], mut pos: u64) -> Result[u64, WireError] noalloc {
+fn read_compact_array_len_min(
+    data: View[Bytes],
+    mut pos: u64,
+    min_elem_bytes: u64,
+) -> Result[u64, WireError] noalloc {
     let raw = read_uvarint32(data, mut pos)?
     if raw == 0 {
         return Ok(0)
     }
     let ulen: u64 = int.widen(raw - 1)
-    if ulen > list.len(data) - pos {
+    if ulen > (list.len(data) - pos) / min_elem_bytes {
         return Error(Truncated)
     }
     Ok(ulen)
+}
+
+pub fn read_array_len(data: View[Bytes], mut pos: u64) -> Result[u64, WireError] noalloc {
+    read_array_len_min(data, mut pos, 1)
+}
+
+pub fn read_compact_array_len(data: View[Bytes], mut pos: u64) -> Result[u64, WireError] noalloc {
+    read_compact_array_len_min(data, mut pos, 1)
 }
 
 fn put_flex_string(mut out: Bytes, flex: bool, s: String) {
@@ -544,11 +564,12 @@ fn read_flex_array_len(
     data: View[Bytes],
     mut pos: u64,
     flex: bool,
+    min_elem_bytes: u64,
 ) -> Result[u64, WireError] noalloc {
     if flex {
-        read_compact_array_len(data, mut pos)
+        read_compact_array_len_min(data, mut pos, min_elem_bytes)
     } else {
-        read_array_len(data, mut pos)
+        read_array_len_min(data, mut pos, min_elem_bytes)
     }
 }
 
@@ -863,7 +884,7 @@ pub fn decode_batch_record(raw: View[Bytes], mut pos: u64) -> Result[BatchRecord
         return Error(BadFrame)
     }
     let hc: u64 = int.widen(int.truncate::[i32, u32](hcount))
-    if hc > list.len(rec_slice) - rpos {
+    if hc > (list.len(rec_slice) - rpos) / MIN_HEADER_WIRE_BYTES {
         return Error(Truncated)
     }
     let mut headers: List[(String, Option[Bytes])] = if hc == 0 {
@@ -915,7 +936,7 @@ fn decode_record_list(
     expected_count: u64,
 ) -> Result[List[BatchRecord], WireError] {
     let total = list.len(raw)
-    if expected_count > MAX_RECORDS_PER_BATCH || expected_count > total {
+    if expected_count > MAX_RECORDS_PER_BATCH || expected_count > total / MIN_RECORD_WIRE_BYTES {
         return Error(Truncated)
     }
     let mut pos = 0u64
@@ -925,39 +946,6 @@ fn decode_record_list(
         list.push(mut recs, take rec)
     }
     Ok(take recs)
-}
-
-pub fn estimate_batch_records(data: View[Bytes]) -> u64 noalloc {
-    let total = list.len(data)
-    let mut pos = 0u64
-    let mut sum = 0u64
-    while pos + 61 <= total {
-        let blen_u: u32 = list.word_be(data, pos + 8)
-        let blen_i: i32 = int.truncate::[u32, i32](blen_u)
-        if blen_i < 49 {
-            break
-        }
-        let blen: u64 = int.widen(blen_u)
-        let next = pos + 12 + blen
-        if next > total {
-            break
-        }
-        if data[pos + 16] == 2u8 {
-            let attrs: u16 = list.word_be(data, pos + 21)
-            if (attrs & 0x20u16) == 0 {
-                let rc_u: u32 = list.word_be(data, pos + 57)
-                let rc_i: i32 = int.truncate::[u32, i32](rc_u)
-                if rc_i > 0 {
-                    let rc: u64 = int.widen(rc_u)
-                    if rc <= MAX_RECORDS_PER_BATCH && sum <= MAX_RECORDS_PER_BATCH - rc {
-                        sum += rc
-                    }
-                }
-            }
-        }
-        pos = next
-    }
-    sum
 }
 
 pub type DecodedBatchHeader {
@@ -1195,7 +1183,7 @@ pub fn decode_api_versions_response(
 ) -> Result[ApiVersionsResponse, WireError] {
     let error_code = read_i16(data, mut pos)?
     let flex = version >= 3 && error_code != ERR_UNSUPPORTED_VERSION
-    let count = read_flex_array_len(data, mut pos, flex)?
+    let count = read_flex_array_len(data, mut pos, flex, 6)?
     let mut apis: List[ApiVersionRange] = list.with_capacity(count)
     for _ in 0u64 .. count {
         let k = read_i16(data, mut pos)?
@@ -1233,7 +1221,7 @@ pub fn decode_sasl_handshake_response(
     mut pos: u64,
 ) -> Result[SaslHandshakeResponse, WireError] {
     let error_code = read_i16(data, mut pos)?
-    let count = read_array_len(data, mut pos)?
+    let count = read_array_len_min(data, mut pos, 2)?
     let mut mechs: List[String] = list.with_capacity(count)
     for _ in 0u64 .. count {
         list.push(mut mechs, read_string(data, mut pos)?)
@@ -1354,7 +1342,7 @@ pub fn decode_metadata_response(
     if version >= 3 {
         let _throttle = read_i32(data, mut pos)?
     }
-    let broker_count = read_flex_array_len(data, mut pos, flex)?
+    let broker_count = read_flex_array_len(data, mut pos, flex, 10)?
     let mut brokers: List[BrokerMeta] = list.with_capacity(broker_count)
     for _ in 0u64 .. broker_count {
         let node_id = read_i32(data, mut pos)?
@@ -1376,7 +1364,7 @@ pub fn decode_metadata_response(
     } else {
         -1i32
     }
-    let topic_count = read_flex_array_len(data, mut pos, flex)?
+    let topic_count = read_flex_array_len(data, mut pos, flex, 8)?
     let mut topics: List[TopicMeta] = list.with_capacity(topic_count)
     for _ in 0u64 .. topic_count {
         let terror = read_i16(data, mut pos)?
@@ -1384,7 +1372,7 @@ pub fn decode_metadata_response(
         if version >= 1 {
             let _is_internal = read_bool(data, mut pos)?
         }
-        let pcount = read_flex_array_len(data, mut pos, flex)?
+        let pcount = read_flex_array_len(data, mut pos, flex, 18)?
         let mut parts: List[PartitionMeta] = list.with_capacity(pcount)
         for _ in 0u64 .. pcount {
             let perror = read_i16(data, mut pos)?
@@ -1395,16 +1383,16 @@ pub fn decode_metadata_response(
             } else {
                 -1i32
             }
-            let rcount = read_flex_array_len(data, mut pos, flex)?
+            let rcount = read_flex_array_len(data, mut pos, flex, 4)?
             for _ in 0u64 .. rcount {
                 let _ = read_i32(data, mut pos)?
             }
-            let icount = read_flex_array_len(data, mut pos, flex)?
+            let icount = read_flex_array_len(data, mut pos, flex, 4)?
             for _ in 0u64 .. icount {
                 let _ = read_i32(data, mut pos)?
             }
             if version >= 5 {
-                let ocount = read_flex_array_len(data, mut pos, flex)?
+                let ocount = read_flex_array_len(data, mut pos, flex, 4)?
                 for _ in 0u64 .. ocount {
                     let _ = read_i32(data, mut pos)?
                 }
@@ -1589,11 +1577,11 @@ pub fn decode_produce_response(
     mut pos: u64,
 ) -> Result[List[ProducePartitionResp], WireError] {
     let flex = version >= 9
-    let tcount = read_flex_array_len(data, mut pos, flex)?
+    let tcount = read_flex_array_len(data, mut pos, flex, 3)?
     let mut out: List[ProducePartitionResp] = list.new()
     for _ in 0u64 .. tcount {
         let tname = read_flex_string(data, mut pos, flex)?
-        let pcount = read_flex_array_len(data, mut pos, flex)?
+        let pcount = read_flex_array_len(data, mut pos, flex, 30)?
         for _ in 0u64 .. pcount {
             let pindex = read_i32(data, mut pos)?
             let err = read_i16(data, mut pos)?
@@ -1601,7 +1589,7 @@ pub fn decode_produce_response(
             let log_ts = read_i64(data, mut pos)?
             let _log_start = read_i64(data, mut pos)?
             if version >= 8 {
-                let rerr_count = read_flex_array_len(data, mut pos, flex)?
+                let rerr_count = read_flex_array_len(data, mut pos, flex, 5)?
                 for _ in 0u64 .. rerr_count {
                     let _bi = read_i32(data, mut pos)?
                     let _bm = read_flex_nullable_string(data, mut pos, flex)?
@@ -1709,18 +1697,18 @@ pub fn decode_fetch_response_spans(
     let _throttle = read_i32(data, mut pos)?
     let top_err = read_i16(data, mut pos)?
     let _session_id = read_i32(data, mut pos)?
-    let tcount = read_flex_array_len(data, mut pos, flex)?
+    let tcount = read_flex_array_len(data, mut pos, flex, 3)?
     let mut out: List[FetchPartitionSpan] = list.new()
     for _ in 0u64 .. tcount {
         let tname = read_flex_string(data, mut pos, flex)?
-        let pcount = read_flex_array_len(data, mut pos, flex)?
+        let pcount = read_flex_array_len(data, mut pos, flex, 32)?
         for _ in 0u64 .. pcount {
             let pindex = read_i32(data, mut pos)?
             let err = read_i16(data, mut pos)?
             let hw = read_i64(data, mut pos)?
             let _lso = read_i64(data, mut pos)?
             let _log_start = read_i64(data, mut pos)?
-            let aborted = read_flex_array_len(data, mut pos, flex)?
+            let aborted = read_flex_array_len(data, mut pos, flex, 16)?
             for _ in 0u64 .. aborted {
                 let _pid = read_i64(data, mut pos)?
                 let _fo = read_i64(data, mut pos)?
@@ -1859,11 +1847,11 @@ pub fn decode_list_offsets_response(
     if version >= 2 {
         let _throttle = read_i32(data, mut pos)?
     }
-    let tcount = read_flex_array_len(data, mut pos, flex)?
+    let tcount = read_flex_array_len(data, mut pos, flex, 3)?
     let mut out: List[ListOffsetsPartitionResp] = list.new()
     for _ in 0u64 .. tcount {
         let tname = read_flex_string(data, mut pos, flex)?
-        let pcount = read_flex_array_len(data, mut pos, flex)?
+        let pcount = read_flex_array_len(data, mut pos, flex, 22)?
         for _ in 0u64 .. pcount {
             let pindex = read_i32(data, mut pos)?
             let err = read_i16(data, mut pos)?
@@ -1979,11 +1967,11 @@ pub fn decode_offset_commit_response(
     if version >= 3 {
         let _throttle = read_i32(data, mut pos)?
     }
-    let tcount = read_flex_array_len(data, mut pos, flex)?
+    let tcount = read_flex_array_len(data, mut pos, flex, 3)?
     let mut first_err: i16 = 0
     for _ in 0u64 .. tcount {
         let _tname = read_flex_string(data, mut pos, flex)?
-        let pcount = read_flex_array_len(data, mut pos, flex)?
+        let pcount = read_flex_array_len(data, mut pos, flex, 6)?
         for _ in 0u64 .. pcount {
             let _pindex = read_i32(data, mut pos)?
             let err = read_i16(data, mut pos)?
@@ -2044,12 +2032,12 @@ pub fn decode_offset_fetch_response(
     if version >= 3 {
         let _throttle = read_i32(data, mut pos)?
     }
-    let tcount = read_flex_array_len(data, mut pos, flex)?
+    let tcount = read_flex_array_len(data, mut pos, flex, 3)?
     let mut found_err: i16 = 0
     let mut found_offset: i64 = -1
     for _ in 0u64 .. tcount {
         let _tname = read_flex_string(data, mut pos, flex)?
-        let pcount = read_flex_array_len(data, mut pos, flex)?
+        let pcount = read_flex_array_len(data, mut pos, flex, 15)?
         for _ in 0u64 .. pcount {
             let _pindex = read_i32(data, mut pos)?
             found_offset = read_i64(data, mut pos)?
