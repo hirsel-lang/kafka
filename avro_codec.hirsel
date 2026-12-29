@@ -1,58 +1,50 @@
 const MAX_COLLECTION_ITEMS: u64 = 1048576
 
-fn collect_named(s: Schema, mut env: Map[String, Schema], depth: u64) -> Result[(), AvroError] {
+fn find_named(s: Schema, full: String, depth: u64) -> Option[View[Schema]] in s noalloc {
     if depth > MAX_DEPTH {
-        return Error(DepthLimit)
+        return None
     }
     match s {
-        Fixed(full, _) => {
-            if option.is_none(map.get(env, full)) {
-                map.insert(mut env, clone(full), clone(s))
-            }
-            Ok(())
+        Fixed(n, _) => if n == full {
+            Some(view s)
+        } else {
+            None
         },
-        Enum(full, _, _) => {
-            if option.is_none(map.get(env, full)) {
-                map.insert(mut env, clone(full), clone(s))
-            }
-            Ok(())
+        Enum(n, _, _) => if n == full {
+            Some(view s)
+        } else {
+            None
         },
-        Record(full, _, fields) => {
-            if option.is_none(map.get(env, full)) {
-                map.insert(mut env, clone(full), clone(s))
+        Record(n, _, fields) => {
+            if n == full {
+                return Some(view s)
             }
-            for f in fields {
-                collect_named(f.schema, mut env, depth + 1)?
+            for i in 0u64 .. list.len(fields) {
+                if let Some(found) = find_named(fields[i].schema, full, depth + 1) {
+                    return Some(found)
+                }
             }
-            Ok(())
+            None
         },
-        Array(item) => collect_named(box.unbox(clone(item)), mut env, depth + 1),
-        Map(val) => collect_named(box.unbox(clone(val)), mut env, depth + 1),
+        Array(item) => find_named(item, full, depth + 1),
+        Map(val) => find_named(val, full, depth + 1),
         Union(branches) => {
-            for b in branches {
-                collect_named(b, mut env, depth + 1)?
+            for i in 0u64 .. list.len(branches) {
+                if let Some(found) = find_named(branches[i], full, depth + 1) {
+                    return Some(found)
+                }
             }
-            Ok(())
+            None
         },
-        Null | Boolean | Int | Long | Float | Double | Bytes | String | Named(..) => Ok(()),
-    }
-}
-
-fn resolve_schema(s: Schema, env: Map[String, Schema], depth: u64) -> Result[Schema, AvroError] {
-    if depth > MAX_DEPTH {
-        return Error(DepthLimit)
-    }
-    if let Named(full) = s {
-        match map.get(env, full) {
-            Some(target) => resolve_schema(clone(target), env, depth + 1),
-            None => Error(InvalidSchema("unresolved named type")),
-        }
-    } else {
-        Ok(clone(s))
+        Null | Boolean | Int | Long | Float | Double | Bytes | String | Named(..) => None,
     }
 }
 
 fn write_uvarint64(mut out: Bytes, value: u64) {
+    if value < 0x80u64 {
+        list.push(mut out, int.truncate(value))
+        return
+    }
     let mut n = value
     loop {
         let low: u8 = int.truncate(n & 0x7f)
@@ -69,6 +61,10 @@ fn write_zigzag32(mut out: Bytes, v: i32) {
     let uv: u32 = int.truncate(v)
     let sign: u32 = int.truncate(v >> 31)
     let zz: u32 = (uv << 1) ^ sign
+    if zz < 0x80u32 {
+        list.push(mut out, int.truncate(zz))
+        return
+    }
     write_uvarint64(mut out, int.widen(zz))
 }
 
@@ -76,13 +72,27 @@ fn write_zigzag64(mut out: Bytes, v: i64) {
     let uv: u64 = int.truncate(v)
     let sign: u64 = int.truncate(v >> 63)
     let zz: u64 = (uv << 1) ^ sign
+    if zz < 0x80u64 {
+        list.push(mut out, int.truncate(zz))
+        return
+    }
     write_uvarint64(mut out, zz)
 }
 
-fn read_zigzag32(data: View[Bytes], mut pos: u64) -> Result[i32, AvroError] {
+fn read_zigzag32(data: View[Bytes], mut pos: u64) -> Result[i32, AvroError] noalloc {
     let end = list.len(data)
-    let mut acc = 0u32
-    let mut shift = 0u32
+    if pos >= end {
+        return Error(Truncated)
+    }
+    let b0 = data[pos]
+    pos += 1
+    if (b0 & 0x80u8) == 0 {
+        let acc: u32 = int.widen(b0)
+        let signed_u: u32 = (acc >> 1) ^ int.wrapping_sub(0u32, acc & 1)
+        return Ok(int.truncate(signed_u))
+    }
+    let mut acc: u32 = int.widen(b0 & 0x7fu8)
+    let mut shift = 7u32
     loop {
         if pos >= end {
             return Error(Truncated)
@@ -101,10 +111,20 @@ fn read_zigzag32(data: View[Bytes], mut pos: u64) -> Result[i32, AvroError] {
     }
 }
 
-fn read_zigzag64(data: View[Bytes], mut pos: u64) -> Result[i64, AvroError] {
+fn read_zigzag64(data: View[Bytes], mut pos: u64) -> Result[i64, AvroError] noalloc {
     let end = list.len(data)
-    let mut acc = 0u64
-    let mut shift = 0u64
+    if pos >= end {
+        return Error(Truncated)
+    }
+    let b0 = data[pos]
+    pos += 1
+    if (b0 & 0x80u8) == 0 {
+        let acc: u64 = int.widen(b0)
+        let signed_u: u64 = (acc >> 1) ^ int.wrapping_sub(0u64, acc & 1)
+        return Ok(int.truncate(signed_u))
+    }
+    let mut acc: u64 = int.widen(b0 & 0x7fu8)
+    let mut shift = 7u64
     loop {
         if pos >= end {
             return Error(Truncated)
@@ -124,17 +144,20 @@ fn read_zigzag64(data: View[Bytes], mut pos: u64) -> Result[i64, AvroError] {
 }
 
 fn encode_value(
+    root: Schema,
     s: Schema,
     v: Value,
-    env: Map[String, Schema],
     mut out: Bytes,
     depth: u64,
 ) -> Result[(), AvroError] {
     if depth > MAX_DEPTH {
         return Error(DepthLimit)
     }
-    let resolved = resolve_schema(s, env, 0)?
-    match resolved {
+    match s {
+        Named(full) => match find_named(root, full, 0) {
+            Some(target) => encode_value(root, target, v, mut out, depth),
+            None => Error(InvalidSchema("unresolved named type")),
+        },
         Null => if let VNull = v {
             Ok(())
         } else {
@@ -228,32 +251,31 @@ fn encode_value(
             Error(Incompatible("expected VString for Enum"))
         },
         Array(item_schema) => if let VArray(items) = v {
-            let item_s = box.unbox(clone(item_schema))
             let n = list.len(items)
             if n > 0 {
                 write_zigzag64(mut out, int.truncate(n))
-                for item in items {
-                    encode_value(clone(item_s), item, env, mut out, depth + 1)?
+                for i in 0u64 .. n {
+                    encode_value(root, item_schema, items[i], mut out, depth + 1)?
                 }
             }
-            write_zigzag64(mut out, 0i64)
+            list.push(mut out, 0u8)
             Ok(())
         } else {
             Error(Incompatible("expected VArray"))
         },
         Map(val_schema) => if let VMap(entries) = v {
-            let val_s = box.unbox(clone(val_schema))
             let n = list.len(entries)
             if n > 0 {
                 write_zigzag64(mut out, int.truncate(n))
-                for (k, val) in entries {
+                for i in 0u64 .. n {
+                    let (k, val) = entries[i]
                     let kb = string.as_bytes(k)
                     write_zigzag64(mut out, int.truncate(list.len(kb)))
                     list.append(mut out, kb)
-                    encode_value(clone(val_s), val, env, mut out, depth + 1)?
+                    encode_value(root, val_schema, val, mut out, depth + 1)?
                 }
             }
-            write_zigzag64(mut out, 0i64)
+            list.push(mut out, 0u8)
             Ok(())
         } else {
             Error(Incompatible("expected VMap"))
@@ -264,33 +286,28 @@ fn encode_value(
                 return Error(BadUnionIndex(idx))
             }
             write_zigzag64(mut out, int.truncate(i))
-            encode_value(clone(branches[i]), box.unbox(clone(inner)), env, mut out, depth + 1)
+            encode_value(root, branches[i], inner, mut out, depth + 1)
         } else {
             Error(Incompatible("expected VUnion"))
         },
         Record(_, _, fields) => if let VRecord(vals) = v {
-            if list.len(vals) != list.len(fields) {
+            let n = list.len(fields)
+            if list.len(vals) != n {
                 return Error(Incompatible("record field count mismatch"))
             }
-            for i in 0u64 .. list.len(fields) {
-                encode_value(clone(fields[i].schema), vals[i], env, mut out, depth + 1)?
+            for i in 0u64 .. n {
+                encode_value(root, fields[i].schema, vals[i], mut out, depth + 1)?
             }
             Ok(())
         } else {
             Error(Incompatible("expected VRecord"))
         },
-        Named(_) => Error(InvalidSchema("unresolved named type")),
     }
 }
 
 pub fn encode(s: Schema, v: Value, mut out: Bytes) -> Result[(), AvroError] {
     let start = list.len(out)
-    let mut env: Map[String, Schema] = map.new()
-    if let Error(e) = collect_named(clone(s), mut env, 0) {
-        list.truncate(mut out, start)
-        return Error(e)
-    }
-    if let Error(e) = encode_value(s, v, env, mut out, 0) {
+    if let Error(e) = encode_value(s, s, v, mut out, 0) {
         list.truncate(mut out, start)
         return Error(e)
     }
@@ -313,9 +330,6 @@ fn read_bytes_slice(data: View[Bytes], mut pos: u64) -> Result[Bytes, AvroError]
 
 fn read_string_val(data: View[Bytes], mut pos: u64) -> Result[String, AvroError] {
     let raw = read_bytes_slice(data, mut pos)?
-    if let Error(_) = std.utf8.validate(raw) {
-        return Error(BadUtf8)
-    }
     match string.from_utf8(take raw) {
         Ok(s) => Ok(take s),
         Error(_) => Error(BadUtf8),
@@ -323,18 +337,21 @@ fn read_string_val(data: View[Bytes], mut pos: u64) -> Result[String, AvroError]
 }
 
 fn skip_avro(
+    root: Schema,
     s: Schema,
-    env: Map[String, Schema],
     data: View[Bytes],
     mut pos: u64,
     depth: u64,
-) -> Result[(), AvroError] {
+) -> Result[(), AvroError] noalloc {
     if depth > MAX_DEPTH {
         return Error(DepthLimit)
     }
-    let resolved = resolve_schema(s, env, 0)?
     let end = list.len(data)
-    match resolved {
+    match s {
+        Named(full) => match find_named(root, full, 0) {
+            Some(target) => skip_avro(root, target, data, mut pos, depth),
+            None => Error(InvalidSchema("unresolved named type")),
+        },
         Null => Ok(()),
         Boolean => {
             if pos >= end {
@@ -396,7 +413,6 @@ fn skip_avro(
             Ok(())
         },
         Array(item_schema) => {
-            let item_s = box.unbox(clone(item_schema))
             let mut total = 0u64
             loop {
                 let count = read_zigzag64(data, mut pos)?
@@ -423,13 +439,12 @@ fn skip_avro(
                     }
                     total += n
                     for _ in 0u64 .. n {
-                        skip_avro(clone(item_s), env, data, mut pos, depth + 1)?
+                        skip_avro(root, item_schema, data, mut pos, depth + 1)?
                     }
                 }
             }
         },
         Map(val_schema) => {
-            let val_s = box.unbox(clone(val_schema))
             let mut total = 0u64
             loop {
                 let count = read_zigzag64(data, mut pos)?
@@ -465,7 +480,7 @@ fn skip_avro(
                             return Error(Truncated)
                         }
                         pos += kl
-                        skip_avro(clone(val_s), env, data, mut pos, depth + 1)?
+                        skip_avro(root, val_schema, data, mut pos, depth + 1)?
                     }
                 }
             }
@@ -476,15 +491,14 @@ fn skip_avro(
                 return Error(BadUnionIndex(int.truncate(idx)))
             }
             let bi: u64 = int.truncate(idx)
-            skip_avro(clone(branches[bi]), env, data, mut pos, depth + 1)
+            skip_avro(root, branches[bi], data, mut pos, depth + 1)
         },
         Record(_, _, fields) => {
-            for f in fields {
-                skip_avro(clone(f.schema), env, data, mut pos, depth + 1)?
+            for i in 0u64 .. list.len(fields) {
+                skip_avro(root, fields[i].schema, data, mut pos, depth + 1)?
             }
             Ok(())
         },
-        Named(_) => Error(InvalidSchema("unresolved named type")),
     }
 }
 
@@ -504,86 +518,87 @@ fn name_matches(
     false
 }
 
-fn branch_match_score(
-    w: Schema,
-    r: Schema,
-    w_env: Map[String, Schema],
-    r_env: Map[String, Schema],
-) -> u8 {
-    let Ok(wr) = resolve_schema(w, w_env, 0) else {
-        return 0
+fn branch_match_score(w_root: Schema, r_root: Schema, w: Schema, r: Schema) -> u8 noalloc {
+    if let Named(full) = w {
+        return match find_named(w_root, full, 0) {
+            Some(target) => branch_match_score(w_root, r_root, target, r),
+            None => 0,
+        }
     }
-    let Ok(rr) = resolve_schema(r, r_env, 0) else {
-        return 0
+    if let Named(full) = r {
+        return match find_named(r_root, full, 0) {
+            Some(target) => branch_match_score(w_root, r_root, w, target),
+            None => 0,
+        }
     }
-    match wr {
-        Null => if let Null = rr {
+    match w {
+        Null => if let Null = r {
             2
         } else {
             0
         },
-        Boolean => if let Boolean = rr {
+        Boolean => if let Boolean = r {
             2
         } else {
             0
         },
-        Int => if let Int = rr {
+        Int => if let Int = r {
             2
-        } else if let Long = rr {
+        } else if let Long = r {
             1
-        } else if let Float = rr {
+        } else if let Float = r {
             1
-        } else if let Double = rr {
-            1
-        } else {
-            0
-        },
-        Long => if let Long = rr {
-            2
-        } else if let Float = rr {
-            1
-        } else if let Double = rr {
+        } else if let Double = r {
             1
         } else {
             0
         },
-        Float => if let Float = rr {
+        Long => if let Long = r {
             2
-        } else if let Double = rr {
+        } else if let Float = r {
+            1
+        } else if let Double = r {
             1
         } else {
             0
         },
-        Double => if let Double = rr {
+        Float => if let Float = r {
             2
-        } else {
-            0
-        },
-        Bytes => if let Bytes = rr {
-            2
-        } else if let String = rr {
+        } else if let Double = r {
             1
         } else {
             0
         },
-        String => if let String = rr {
+        Double => if let Double = r {
             2
-        } else if let Bytes = rr {
+        } else {
+            0
+        },
+        Bytes => if let Bytes = r {
+            2
+        } else if let String = r {
             1
         } else {
             0
         },
-        Array(_) => if let Array(_) = rr {
+        String => if let String = r {
+            2
+        } else if let Bytes = r {
+            1
+        } else {
+            0
+        },
+        Array(_) => if let Array(_) = r {
             2
         } else {
             0
         },
-        Map(_) => if let Map(_) = rr {
+        Map(_) => if let Map(_) = r {
             2
         } else {
             0
         },
-        Fixed(wn, ws) => if let Fixed(rn, rs) = rr {
+        Fixed(wn, ws) => if let Fixed(rn, rs) = r {
             if wn == rn && ws == rs {
                 2
             } else {
@@ -592,7 +607,7 @@ fn branch_match_score(
         } else {
             0
         },
-        Enum(wn, _, _) => if let Enum(rn, _, _) = rr {
+        Enum(wn, _, _) => if let Enum(rn, _, _) = r {
             if wn == rn {
                 2
             } else {
@@ -601,7 +616,7 @@ fn branch_match_score(
         } else {
             0
         },
-        Record(wn, _, _) => if let Record(rn, raliases, _) = rr {
+        Record(wn, _, _) => if let Record(rn, raliases, _) = r {
             if name_matches(wn, rn, raliases) {
                 2
             } else {
@@ -615,14 +630,14 @@ fn branch_match_score(
 }
 
 fn select_reader_branch(
+    w_root: Schema,
+    r_root: Schema,
     w: Schema,
     branches: List[Schema],
-    w_env: Map[String, Schema],
-    r_env: Map[String, Schema],
-) -> Option[u64] {
+) -> Option[u64] noalloc {
     let mut promo: Option[u64] = None
     for i in 0u64 .. list.len(branches) {
-        let score = branch_match_score(clone(w), clone(branches[i]), w_env, r_env)
+        let score = branch_match_score(w_root, r_root, w, branches[i])
         if score == 2 {
             return Some(i)
         }
@@ -634,10 +649,10 @@ fn select_reader_branch(
 }
 
 fn decode_value(
-    writer: Schema,
-    reader: Schema,
-    w_env: Map[String, Schema],
-    r_env: Map[String, Schema],
+    w_root: Schema,
+    r_root: Schema,
+    w: Schema,
+    r: Schema,
     data: View[Bytes],
     mut pos: u64,
     depth: u64,
@@ -645,21 +660,31 @@ fn decode_value(
     if depth > MAX_DEPTH {
         return Error(DepthLimit)
     }
-    let w = resolve_schema(writer, w_env, 0)?
-    let r = resolve_schema(reader, r_env, 0)?
+    if let Named(full) = w {
+        return match find_named(w_root, full, 0) {
+            Some(target) => decode_value(w_root, r_root, target, r, data, mut pos, depth),
+            None => Error(InvalidSchema("unresolved named type")),
+        }
+    }
+    if let Named(full) = r {
+        return match find_named(r_root, full, 0) {
+            Some(target) => decode_value(w_root, r_root, w, target, data, mut pos, depth),
+            None => Error(InvalidSchema("unresolved named type")),
+        }
+    }
     if let Union(w_branches) = w {
         let raw_idx = read_zigzag64(data, mut pos)?
         if raw_idx < 0 || int.truncate::[i64, u64](raw_idx) >= list.len(w_branches) {
             return Error(BadUnionIndex(int.truncate(raw_idx)))
         }
         let wi: u64 = int.truncate(raw_idx)
-        return decode_value(clone(w_branches[wi]), r, w_env, r_env, data, mut pos, depth + 1)
+        return decode_value(w_root, r_root, w_branches[wi], r, data, mut pos, depth + 1)
     }
     if let Union(r_branches) = r {
-        let Some(ri) = select_reader_branch(clone(w), r_branches, w_env, r_env) else {
+        let Some(ri) = select_reader_branch(w_root, r_root, w, r_branches) else {
             return Error(Incompatible("no matching branch in reader union"))
         }
-        let inner = decode_value(w, clone(r_branches[ri]), w_env, r_env, data, mut pos, depth + 1)?
+        let inner = decode_value(w_root, r_root, w, r_branches[ri], data, mut pos, depth + 1)?
         return Ok(VUnion(int.truncate(ri), box.new(take inner)))
     }
     let end = list.len(data)
@@ -777,10 +802,12 @@ fn decode_value(
             if idx >= list.len(wsyms) {
                 return Error(Incompatible("enum index out of range"))
             }
-            let sym = clone(wsyms[idx])
+            if idx < list.len(rsyms) && rsyms[idx] == wsyms[idx] {
+                return Ok(VString(clone(wsyms[idx])))
+            }
             for rs in rsyms {
-                if rs == sym {
-                    return Ok(VString(take sym))
+                if rs == wsyms[idx] {
+                    return Ok(VString(clone(wsyms[idx])))
                 }
             }
             match rdef {
@@ -791,8 +818,6 @@ fn decode_value(
             Error(Incompatible("expected Enum reader"))
         },
         Array(w_item) => if let Array(r_item) = r {
-            let wi_s = box.unbox(clone(w_item))
-            let ri_s = box.unbox(clone(r_item))
             let mut out: List[Value] = list.new()
             loop {
                 let raw_count = read_zigzag64(data, mut pos)?
@@ -814,12 +839,13 @@ fn decode_value(
                 if count > MAX_COLLECTION_ITEMS - list.len(out) {
                     return Error(Incompatible("array item bound exceeded"))
                 }
+                list.reserve(mut out, count)
                 for _ in 0u64 .. count {
                     let elem = decode_value(
-                        clone(wi_s),
-                        clone(ri_s),
-                        w_env,
-                        r_env,
+                        w_root,
+                        r_root,
+                        w_item,
+                        r_item,
                         data,
                         mut pos,
                         depth + 1,
@@ -831,8 +857,6 @@ fn decode_value(
             Error(Incompatible("expected Array reader"))
         },
         Map(w_val) => if let Map(r_val) = r {
-            let wv_s = box.unbox(clone(w_val))
-            let rv_s = box.unbox(clone(r_val))
             let mut out: List[(String, Value)] = list.new()
             loop {
                 let raw_count = read_zigzag64(data, mut pos)?
@@ -854,17 +878,10 @@ fn decode_value(
                 if count > MAX_COLLECTION_ITEMS - list.len(out) {
                     return Error(Incompatible("map item bound exceeded"))
                 }
+                list.reserve(mut out, count)
                 for _ in 0u64 .. count {
                     let key = read_string_val(data, mut pos)?
-                    let val = decode_value(
-                        clone(wv_s),
-                        clone(rv_s),
-                        w_env,
-                        r_env,
-                        data,
-                        mut pos,
-                        depth + 1,
-                    )?
+                    let val = decode_value(w_root, r_root, w_val, r_val, data, mut pos, depth + 1)?
                     list.push(mut out, (take key, take val))
                 }
             }
@@ -875,15 +892,41 @@ fn decode_value(
             if !name_matches(wn, rn, raliases) {
                 return Error(Incompatible("record name mismatch"))
             }
+            let wcount = list.len(wfields)
             let rcount = list.len(rfields)
+            let mut aligned = wcount == rcount
+            if aligned {
+                for i in 0u64 .. rcount {
+                    if wfields[i].name != rfields[i].name {
+                        aligned = false
+                        break
+                    }
+                }
+            }
+            if aligned {
+                let mut out: List[Value] = list.with_capacity(rcount)
+                for i in 0u64 .. rcount {
+                    let val = decode_value(
+                        w_root,
+                        r_root,
+                        wfields[i].schema,
+                        rfields[i].schema,
+                        data,
+                        mut pos,
+                        depth + 1,
+                    )?
+                    list.push(mut out, take val)
+                }
+                return Ok(VRecord(take out))
+            }
             let mut slots: List[Option[Value]] = list.with_capacity(rcount)
             for _ in 0u64 .. rcount {
                 list.push(mut slots, None)
             }
-            for wf in wfields {
+            for wi in 0u64 .. wcount {
                 let mut matched: Option[u64] = None
                 for ri in 0u64 .. rcount {
-                    if name_matches(wf.name, rfields[ri].name, rfields[ri].aliases) {
+                    if name_matches(wfields[wi].name, rfields[ri].name, rfields[ri].aliases) {
                         matched = Some(ri)
                         break
                     }
@@ -891,23 +934,23 @@ fn decode_value(
                 match matched {
                     Some(ri) => {
                         let val = decode_value(
-                            clone(wf.schema),
-                            clone(rfields[ri].schema),
-                            w_env,
-                            r_env,
+                            w_root,
+                            r_root,
+                            wfields[wi].schema,
+                            rfields[ri].schema,
                             data,
                             mut pos,
                             depth + 1,
                         )?
                         slots[ri] = Some(take val)
                     },
-                    None => skip_avro(clone(wf.schema), w_env, data, mut pos, depth + 1)?,
+                    None => skip_avro(w_root, wfields[wi].schema, data, mut pos, depth + 1)?,
                 }
             }
             let mut out: List[Value] = list.with_capacity(rcount)
             for ri in 0u64 .. rcount {
-                match slots[ri] {
-                    Some(v) => list.push(mut out, clone(v)),
+                match list.set(mut slots, ri, None) {
+                    Some(take v) => list.push(mut out, take v),
                     None => match rfields[ri].default {
                         Some(d) => list.push(mut out, clone(d)),
                         None => return Error(Incompatible("missing required reader field")),
@@ -923,12 +966,8 @@ fn decode_value(
 }
 
 pub fn decode(writer: Schema, reader: Schema, data: View[Bytes]) -> Result[Value, AvroError] {
-    let mut w_env: Map[String, Schema] = map.new()
-    collect_named(clone(writer), mut w_env, 0)?
-    let mut r_env: Map[String, Schema] = map.new()
-    collect_named(clone(reader), mut r_env, 0)?
     let mut pos = 0u64
-    decode_value(writer, reader, w_env, r_env, data, mut pos, 0)
+    decode_value(writer, reader, writer, reader, data, mut pos, 0)
 }
 
 pub fn frame_encode(schema_id: u32, s: Schema, v: Value, mut out: Bytes) -> Result[(), AvroError] {
