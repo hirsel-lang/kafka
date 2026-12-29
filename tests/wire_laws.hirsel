@@ -1,7 +1,32 @@
-fn sample_records() -> List[wire.BatchRecord] {
-    let mut big_payload: Bytes = list.with_capacity(2048)
-    for i in 0u64 .. 2048 {
-        list.push(mut big_payload, int.truncate::[u64, u8]((i % 16) + 65))
+fn hex_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else {
+        assert(false)
+        0u8
+    }
+}
+
+fn from_hex(s: String) -> Bytes {
+    let raw = string.as_bytes(s)
+    assert(list.len(raw) % 2 == 0)
+    let n = list.len(raw) / 2
+    let mut out: Bytes = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let hi = hex_nibble(raw[i * 2])
+        let lo = hex_nibble(raw[i * 2 + 1])
+        list.push(mut out, (hi << 4) | lo)
+    }
+    take out
+}
+
+fn external_vector_records() -> List[wire.BatchRecord] {
+    let mut val2: Bytes = list.with_capacity(143)
+    list.append(mut val2, b"hello-kafka-v2-")
+    for _ in 0u32 .. 16 {
+        list.append(mut val2, b"abcdefgh")
     }
     [
         wire.BatchRecord(
@@ -22,10 +47,76 @@ fn sample_records() -> List[wire.BatchRecord] {
             offset_delta: 2,
             timestamp_delta: 500,
             key: Some(clone(b"order-1")),
-            value: Some(take big_payload),
+            value: Some(take val2),
             headers: [("trace-id", Some(clone(b"abc-123"))), ("tombstone-hdr", None)],
         ),
     ]
+}
+
+fn decode_batches_collect(
+    data: View[Bytes],
+    max_output: u64,
+    allow_partial_tail: bool,
+) -> Result[(List[wire.DecodedBatchHeader], List[wire.BatchRecord]), wire.WireError] {
+    let mut scratch: Bytes = list.new()
+    let mut zd: Option[std.zstd.Decoder] = None
+    let mut hdrs: List[wire.DecodedBatchHeader] = list.new()
+    let mut recs: List[wire.BatchRecord] = list.new()
+    wire.decode_batches_with(
+        data,
+        max_output,
+        allow_partial_tail,
+        mut scratch,
+        mut zd,
+        scoped fn(hdr: wire.DecodedBatchHeader, take rec_opt: Option[wire.BatchRecord]) {
+            match take rec_opt {
+                None => list.push(mut hdrs, hdr),
+                Some(take rec) => list.push(mut recs, take rec),
+            }
+        },
+    )?
+    Ok((take hdrs, take recs))
+}
+
+fn encode_test_batch(
+    meta: wire.BatchHeaderMeta,
+    recs: View[List[wire.BatchRecord]],
+    mut encoded: Bytes,
+) -> Result[(), wire.WireError] {
+    let mut raw_len = 0u64
+    for i in 0u64 .. list.len(recs) {
+        let bl = wire.record_body_len(
+            recs[i].timestamp_delta,
+            recs[i].offset_delta,
+            recs[i].key,
+            recs[i].value,
+            recs[i].headers,
+        )
+        raw_len += wire.zigzag32_len(int.truncate::[u64, i32](bl)) + bl
+    }
+    let mut scratch_raw: Bytes = list.new()
+    let mut lz4_scratch: Bytes = list.new()
+    let mut zstd_enc: Option[std.zstd.Encoder] = None
+    wire.encode_batch_into(
+        meta,
+        raw_len,
+        scoped fn(mut dst: Bytes) {
+            for i in 0u64 .. list.len(recs) {
+                wire.write_batch_record(
+                    mut dst,
+                    recs[i].timestamp_delta,
+                    recs[i].offset_delta,
+                    recs[i].key,
+                    recs[i].value,
+                    recs[i].headers,
+                )
+            }
+        },
+        mut encoded,
+        mut scratch_raw,
+        mut lz4_scratch,
+        mut zstd_enc,
+    )
 }
 
 fn assert_records_equal(a: View[List[wire.BatchRecord]], b: View[List[wire.BatchRecord]]) {
@@ -57,19 +148,104 @@ fn assert_records_equal(a: View[List[wire.BatchRecord]], b: View[List[wire.Batch
 
 @test
 fn record_batch_v2_roundtrip_and_framing() {
-    let recs = sample_records()
-    let codecs: List[wire.Compression] = [wire.None, wire.Gzip, wire.Snappy, wire.Lz4, wire.Zstd]
-    for ci in 0u64 .. list.len(codecs) {
-        let comp = codecs[ci]
+    let recs = external_vector_records()
+    // Captured from Apache Kafka 4.4.0 partition log written by librdkafka 2.16.0.
+    let external_vectors: List[
+        (wire.Compression, i64, String),
+    ] = [
+        (
+            wire.None,
+            0i64,
+            "0000000000000000000001140000000002e0f66bd30000000000020000018bcfe568000000018bcfe569f400000000000000000000000000000000000336000000010104106e756c6c2d6864720112656d7074792d686472000c003202000000fc0200e807040e6f726465722d319e0268656c6c6f2d6b61666b612d76322d6162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768041074726163652d69640e6162632d3132331a746f6d6273746f6e652d68647201",
+        ),
+        (
+            wire.Gzip,
+            1i64,
+            "0000000000000000000000ab00000000025ce213f90001000000020000018bcfe568000000018bcfe569f40000000000000001000000000000000000031f8b08000000000000033363606060646411c82bcdc9d1cd482962144acd2d28a904311978188c9880d27f98185eb0b3f0e517a5a416e91ace63ca48cdc9c9d7cd4e4ccb4ed42d33d24d4c4a4e494d4bcf18289a45a0a4283139553733850f28a46b68642c55929f9b545c929f970af61100bc07cb35e3000000",
+        ),
+        (
+            wire.Snappy,
+            2i64,
+            "0000000000000000000000a50000000002b2722fc50002000000020000018bcfe568000000018bcfe569f4000000000000000200000000000000000003e3015836000000010104106e756c6c2d6864720112656d707479010bb8000c003202000000fc0200e807040e6f726465722d319e0268656c6c6f2d6b61666b612d76322d6162636465666768fe0800de080080041074726163652d69640e6162632d3132331a746f6d6273746f6e652d68647201",
+        ),
+        (
+            wire.Lz4,
+            3i64,
+            "0000000000000000000000b200000000027e8a58220003000000020000018bcfe568000000018bcfe569f400000000000000030000000000000000000304224d1860408272000000f00836000000010104106e756c6c2d6864720112656d7074790b00ff20000c003202000000fc0200e807040e6f726465722d319e0268656c6c6f2d6b61666b612d76322d6162636465666768080065f012041074726163652d69640e6162632d3132331a746f6d6273746f6e652d6864720100000000",
+        ),
+        (
+            wire.Zstd,
+            4i64,
+            "0000000000000000000000aa000000000207da3aaf0004000000020000018bcfe568000000018bcfe569f400000000000000040000000000000000000328b52ffd0058850300b2c61923b0271dac9024c905a31436db24d84d481a2d1b9192944951b865b1a02d2140d962ef14a895711ff712cc716f40580a2e2c113de02ed92f516c60561796b816980d930dbad6965343c15e6d872880e3e9f13fad07decac878086705a895b135c5932884fe170201004a5d5aa2",
+        ),
+    ]
+    for ci in 0u64 .. list.len(external_vectors) {
+        let (comp, pid, hex) = external_vectors[ci]
+        let wire_bytes = from_hex(hex)
+        let (
+            ext_hdrs,
+            ext_recs,
+        ) = result.unwrap(decode_batches_collect(view wire_bytes, 1048576, false))
+        assert(list.len(ext_hdrs) == 1)
+        assert(ext_hdrs[0].base_offset == 0i64)
+        assert(ext_hdrs[0].compression == comp)
+        assert(ext_hdrs[0].last_offset_delta == 2i32)
+        assert(ext_hdrs[0].base_timestamp == 1700000000000i64)
+        assert(ext_hdrs[0].max_timestamp == 1700000000500i64)
+        assert(ext_hdrs[0].producer_id == pid)
+        assert(ext_hdrs[0].producer_epoch == 0i16)
+        assert(ext_hdrs[0].base_sequence == 0i32)
+        assert(ext_hdrs[0].record_count == 3)
+        assert_records_equal(view recs, view ext_recs)
+
+        let mut bad_ext_crc = clone(wire_bytes)
+        bad_ext_crc[21] ^= 0x80u8
+        if let Error(
+            wire.BadCrc,
+        ) = decode_batches_collect(view bad_ext_crc, 1048576, false) {} else {
+            assert(false)
+        }
+        if let wire.None = comp {
+            let mut exact_none: Bytes = list.new()
+            let () = result
+                .unwrap(encode_test_batch(
+                wire.BatchHeaderMeta(
+                    base_offset: 0i64,
+                    compression: wire.None,
+                    last_offset_delta: 2i32,
+                    base_timestamp: 1700000000000i64,
+                    max_timestamp: 1700000000500i64,
+                    producer_id: 0i64,
+                    producer_epoch: 0i16,
+                    base_sequence: 0i32,
+                    record_count: list.len(recs),
+                ),
+                view recs,
+                mut exact_none,
+            ))
+            assert(list.len(exact_none) == list.len(wire_bytes))
+            assert(list.slice(exact_none, 0, 12) == list.slice(wire_bytes, 0, 12))
+            assert(list.slice(exact_none, 12, 16) == b"\xff\xff\xff\xff")
+            assert(
+                list.slice(exact_none, 16, list.len(exact_none))
+                    == list.slice(wire_bytes, 16, list.len(wire_bytes)),
+            )
+        }
+
         let mut encoded: Bytes = list.new()
         let () = result
-            .unwrap(wire.encode_record_batch(
-            100i64,
-            comp,
-            42i64,
-            3i16,
-            7i32,
-            1700000000000i64,
+            .unwrap(encode_test_batch(
+            wire.BatchHeaderMeta(
+                base_offset: 100i64,
+                compression: comp,
+                last_offset_delta: 2i32,
+                base_timestamp: 1700000000000i64,
+                max_timestamp: 1700000000500i64,
+                producer_id: 42i64,
+                producer_epoch: 3i16,
+                base_sequence: 7i32,
+                record_count: list.len(recs),
+            ),
             view recs,
             mut encoded,
         ))
@@ -79,27 +255,29 @@ fn record_batch_v2_roundtrip_and_framing() {
         let calc_crc = crc32c.update(0u32, clone(list.slice(encoded, 21, list.len(encoded))))
         assert(stored_crc == calc_crc)
 
-        let decoded = result.unwrap(wire.decode_record_batches(view encoded, 1048576, false))
-        assert(list.len(decoded) == 1)
-        assert(decoded[0].base_offset == 100i64)
-        assert(decoded[0].compression == comp)
-        assert(decoded[0].producer_id == 42i64)
-        assert(decoded[0].producer_epoch == 3i16)
-        assert(decoded[0].base_sequence == 7i32)
-        assert(decoded[0].base_timestamp == 1700000000000i64)
-        assert(decoded[0].max_timestamp == 1700000000500i64)
-        assert_records_equal(view recs, view decoded[0].records)
+        let (
+            dec_hdrs,
+            dec_recs,
+        ) = result.unwrap(decode_batches_collect(view encoded, 1048576, false))
+        assert(list.len(dec_hdrs) == 1)
+        assert(dec_hdrs[0].base_offset == 100i64)
+        assert(dec_hdrs[0].compression == comp)
+        assert(dec_hdrs[0].last_offset_delta == 2i32)
+        assert(dec_hdrs[0].producer_id == 42i64)
+        assert(dec_hdrs[0].producer_epoch == 3i16)
+        assert(dec_hdrs[0].base_sequence == 7i32)
+        assert(dec_hdrs[0].base_timestamp == 1700000000000i64)
+        assert(dec_hdrs[0].max_timestamp == 1700000000500i64)
+        assert_records_equal(view recs, view dec_recs)
 
         let mut rebaked = clone(encoded)
         rebaked[0] ^= 0x01u8
-        let re_decoded = result.unwrap(wire.decode_record_batches(view rebaked, 1048576, false))
-        assert(re_decoded[0].base_offset != 100i64)
+        let (re_hdrs, _) = result.unwrap(decode_batches_collect(view rebaked, 1048576, false))
+        assert(re_hdrs[0].base_offset != 100i64)
 
         let mut bad_crc = clone(encoded)
         bad_crc[21] ^= 0x80u8
-        if let Error(
-            wire.BadCrc,
-        ) = wire.decode_record_batches(view bad_crc, 1048576, false) {} else {
+        if let Error(wire.BadCrc) = decode_batches_collect(view bad_crc, 1048576, false) {} else {
             assert(false)
         }
     }
@@ -111,12 +289,14 @@ fn record_batch_v2_roundtrip_and_framing() {
         mut raw_snappy_payload,
     ))
     let mut raw_snappy_out: Bytes = list.new()
+    let mut zd_none: Option[std.zstd.Decoder] = None
     let () = result
-        .unwrap(wire.decompress_payload(
+        .unwrap(wire.decompress_payload_with(
         wire.Snappy,
         view raw_snappy_payload,
         4096,
         mut raw_snappy_out,
+        mut zd_none,
     ))
     assert(raw_snappy_out == b"hello snappy kafka raw fallback")
 
@@ -242,14 +422,14 @@ fn malformed_frame_and_avro_bounds() {
     let mut bad_batch: Bytes = list.new()
     wire.put_i64(mut bad_batch, 0i64)
     wire.put_i32(mut bad_batch, 10i32)
-    if let Error(wire.BadFrame) = wire.decode_record_batches(view bad_batch, 4096, false) {} else {
+    if let Error(wire.BadFrame) = decode_batches_collect(view bad_batch, 4096, false) {} else {
         assert(false)
     }
 
     let mut bad_magic: Bytes = std.list.filled(61, 0u8)
     list.set_word_be(mut bad_magic, 8, 49u32)
     bad_magic[16] = 1u8
-    if let Error(wire.BadMagic) = wire.decode_record_batches(view bad_magic, 4096, false) {} else {
+    if let Error(wire.BadMagic) = decode_batches_collect(view bad_magic, 4096, false) {} else {
         assert(false)
     }
 
@@ -276,18 +456,33 @@ fn malformed_frame_and_avro_bounds() {
     wire.put_i8(mut neg_batch, 2i8)
     wire.put_u32(mut neg_batch, crc)
     list.append(mut neg_batch, body)
-    if let Error(wire.BadFrame) = wire.decode_record_batches(view neg_batch, 4096, false) {} else {
+    if let Error(wire.BadFrame) = decode_batches_collect(view neg_batch, 4096, false) {} else {
         assert(false)
     }
 
     let bomb_raw = std.list.filled(65536, 0x41u8)
     let bomb_codecs: List[wire.Compression] = [wire.Gzip, wire.Snappy, wire.Lz4, wire.Zstd]
+    let mut lz4_scratch: Bytes = list.new()
+    let mut zstd_enc: Option[std.zstd.Encoder] = None
+    let mut zstd_dec_none: Option[std.zstd.Decoder] = None
     for ci in 0u64 .. list.len(bomb_codecs) {
         let mut comp_bytes: Bytes = list.new()
         let () = result
-            .unwrap(wire.compress_payload(bomb_codecs[ci], view bomb_raw, mut comp_bytes))
+            .unwrap(wire.compress_payload_with(
+            bomb_codecs[ci],
+            view bomb_raw,
+            mut comp_bytes,
+            mut lz4_scratch,
+            mut zstd_enc,
+        ))
         let mut sink: Bytes = list.new()
-        let res = wire.decompress_payload(bomb_codecs[ci], view comp_bytes, 1024, mut sink)
+        let res = wire.decompress_payload_with(
+            bomb_codecs[ci],
+            view comp_bytes,
+            1024,
+            mut sink,
+            mut zstd_dec_none,
+        )
         assert(res == Error(wire.OutputLimit))
     }
 
@@ -354,7 +549,7 @@ fn malformed_frame_and_avro_bounds() {
     list.put_word_le(mut lz4_bomb, 0u32)
     let lz4_bomb_res = bound bytes 262144 {
         let mut sink: Bytes = list.new()
-        wire.decompress_payload(wire.Lz4, view lz4_bomb, 16777216, mut sink)
+        wire.decompress_payload_with(wire.Lz4, view lz4_bomb, 16777216, mut sink, mut zstd_dec_none)
     }
     if let Ok(Error(wire.BadFrame)) = lz4_bomb_res {} else {
         assert(false)

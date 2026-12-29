@@ -544,44 +544,6 @@ pub fn compress_payload_with(
     Ok(())
 }
 
-pub fn compress_payload(
-    codec: Compression,
-    data: View[Bytes],
-    mut out: Bytes,
-) -> Result[(), WireError] {
-    let start = list.len(out)
-    let res = match codec {
-        None => {
-            list.append(mut out, data)
-            Ok(())
-        },
-        Gzip => match std.flate.checked_level(6) {
-            Some(lvl) => {
-                std.flate.encode(mut out, std.flate.Gzip, data, lvl)
-                Ok(())
-            },
-            None => Error(CompressionFailed),
-        },
-        Snappy => compress_xerial_snappy(data, mut out),
-        Lz4 => {
-            let mut scratch: Bytes = list.new()
-            compress_lz4_frame_with(data, mut out, mut scratch)
-        },
-        Zstd => match std.zstd.checked_level(3) {
-            Some(lvl) => {
-                std.zstd.encode(mut out, data, lvl)
-                Ok(())
-            },
-            None => Error(CompressionFailed),
-        },
-    }
-    if let Error(e) = res {
-        list.truncate(mut out, start)
-        return Error(e)
-    }
-    Ok(())
-}
-
 pub fn decompress_payload_with(
     codec: Compression,
     data: View[Bytes],
@@ -620,27 +582,6 @@ pub fn decompress_payload_with(
         Snappy => decompress_snappy_kafka(data, max_output, mut out),
         Lz4 => decompress_lz4_frame(data, max_output, mut out),
         Zstd => decompress_zstd_reusable(data, max_output, mut out, mut zstd_dec),
-    }
-}
-
-pub fn decompress_payload(
-    codec: Compression,
-    data: View[Bytes],
-    max_output: u64,
-    mut out: Bytes,
-) -> Result[(), WireError] {
-    if let Zstd = codec {
-        let start = list.len(out)
-        match std.zstd.decode(mut out, data, max_output, 8388608) {
-            Ok(()) => Ok(()),
-            Error(e) => {
-                list.truncate(mut out, start)
-                Error(map_zstd_error(e))
-            },
-        }
-    } else {
-        let mut zd: Option[std.zstd.Decoder] = None
-        decompress_payload_with(codec, data, max_output, mut out, mut zd)
     }
 }
 

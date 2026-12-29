@@ -295,7 +295,7 @@ fn build_produce_resp_body(
     take body
 }
 
-fn extract_produce_batch(version: i16, body: View[Bytes]) -> wire.RecordBatch {
+fn extract_produce_raw_batch(version: i16, body: View[Bytes]) -> Bytes {
     let flex = version >= 9
     let mut pos = 0u64
     let _ = if flex {
@@ -326,24 +326,11 @@ fn extract_produce_batch(version: i16, body: View[Bytes]) -> wire.RecordBatch {
     } else {
         result.unwrap(wire.read_nullable_bytes(body, mut pos))
     }
-    let Some(raw) = take raw_opt else {
+    let Some(take raw) = take raw_opt else {
         assert(false)
-        return wire.RecordBatch(
-            base_offset: 0,
-            partition_leader_epoch: 0,
-            compression: wire.None,
-            is_control: false,
-            base_timestamp: 0,
-            max_timestamp: 0,
-            producer_id: -1,
-            producer_epoch: -1,
-            base_sequence: -1,
-            records: [],
-        )
+        return list.new()
     }
-    let batches = result.unwrap(wire.decode_record_batches(view raw, 1048576, false))
-    assert(list.len(batches) == 1)
-    clone(batches[0])
+    take raw
 }
 
 fn broker1_task(take listener: Listener, p1: u16, p2: u16) waits {
@@ -438,34 +425,49 @@ fn broker2_task(take listener: Listener, p1: u16, p2: u16) waits {
                 result
                     .unwrap(send_broker_resp(mut tx, req.corr_id, req.api_version >= 9, view body))
             } else if req.api_key == wire.API_PRODUCE {
-                let batch = extract_produce_batch(req.api_version, view req.body)
-                assert(batch.producer_id == 777i64)
-                assert(batch.producer_epoch == 2i16)
+                let mut raw_batch = extract_produce_raw_batch(req.api_version, view req.body)
+                let mut hdrs: List[wire.DecodedBatchHeader] = list.new()
+                let mut rec_seen = 0u64
+                let mut scratch: Bytes = list.new()
+                let mut zdec: Option[std.zstd.Decoder] = None
+                let () = result
+                    .unwrap(wire.decode_batches_with(
+                    view raw_batch,
+                    1048576,
+                    false,
+                    mut scratch,
+                    mut zdec,
+                    scoped fn(h: wire.DecodedBatchHeader, take rec_opt: Option[wire.BatchRecord]) {
+                        match take rec_opt {
+                            None => list.push(mut hdrs, h),
+                            Some(_) => {
+                                rec_seen += 1
+                            },
+                        }
+                    },
+                ))
+                assert(list.len(hdrs) == 1)
+                let hdr = hdrs[0]
+                assert(hdr.producer_id == 777i64)
+                assert(hdr.producer_epoch == 2i16)
+                assert(hdr.record_count == rec_seen)
+                assert(hdr.last_offset_delta == int.truncate::[u64, i32](rec_seen - 1))
                 if !dropped_once {
-                    assert(batch.base_sequence == 0i32)
+                    assert(hdr.base_sequence == 0i32)
                     dropped_once = true
                     break
                 }
                 if produce_acks == 0 {
-                    assert(batch.base_sequence == 0i32)
-                    assert(list.len(batch.records) == 2)
+                    assert(hdr.base_sequence == 0i32)
+                    assert(rec_seen == 2)
                 } else {
-                    assert(batch.base_sequence == 2i32)
-                    assert(list.len(batch.records) == 1)
+                    assert(hdr.base_sequence == 2i32)
+                    assert(rec_seen == 1)
                 }
                 let assigned_base = next_offset
-                let () = result
-                    .unwrap(wire.encode_record_batch(
-                    assigned_base,
-                    batch.compression,
-                    batch.producer_id,
-                    batch.producer_epoch,
-                    batch.base_sequence,
-                    batch.base_timestamp,
-                    view batch.records,
-                    mut stored_batches,
-                ))
-                next_offset += int.truncate::[u64, i64](list.len(batch.records))
+                list.set_word_be(mut raw_batch, 0, int.truncate::[i64, u64](assigned_base))
+                list.append(mut stored_batches, raw_batch)
+                next_offset += int.truncate::[u64, i64](rec_seen)
                 produce_acks += 1
                 let body = build_produce_resp_body(
                     req.api_version,
@@ -961,22 +963,24 @@ fn seq_error_broker_task(take listener: Listener, port_num: u16) waits {
             } else {
                 (2u64, 7u64, false)
             }
-            wire.begin_record_batch_header(
-                mut batch,
-                fetch_off,
-                wire.None,
-                0i32,
-                1700000000000i64,
-                1700000000000i64,
-                -1i64,
-                -1i16,
-                -1i32,
-                claimed_recs,
-            )
+            wire.put_i64(mut batch, fetch_off)
+            wire.put_i32(mut batch, int.truncate::[u64, i32](49 + extra_bytes))
+            wire.put_i32(mut batch, -1i32)
+            wire.put_i8(mut batch, 2i8)
+            wire.put_u32(mut batch, 0u32)
+            wire.put_i16(mut batch, 0i16)
+            wire.put_i32(mut batch, 0i32)
+            wire.put_i64(mut batch, 1700000000000i64)
+            wire.put_i64(mut batch, 1700000000000i64)
+            wire.put_i64(mut batch, -1i64)
+            wire.put_i16(mut batch, -1i16)
+            wire.put_i32(mut batch, -1i32)
+            wire.put_i32(mut batch, int.truncate::[u64, i32](claimed_recs))
             for _ in 0u64 .. extra_bytes {
                 list.push(mut batch, 0u8)
             }
-            wire.finish_record_batch(mut batch, 0)
+            let crc = crc32c.update(0u32, list.slice(batch, 21, list.len(batch)))
+            list.set_word_be(mut batch, 17, crc)
             if corrupt_crc {
                 batch[17] ^= 0xffu8
             }

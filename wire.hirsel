@@ -581,17 +581,16 @@ pub type BatchRecord {
     headers: List[(String, Option[Bytes])]
 }
 
-pub type RecordBatch {
+pub type BatchHeaderMeta {
     base_offset: i64,
-    partition_leader_epoch: i32,
     compression: Compression,
-    is_control: bool,
+    last_offset_delta: i32,
     base_timestamp: i64,
     max_timestamp: i64,
     producer_id: i64,
     producer_epoch: i16,
     base_sequence: i32,
-    records: List[BatchRecord]
+    record_count: u64
 }
 
 fn uvarint_len(v: u64) -> u64 noalloc {
@@ -721,35 +720,24 @@ pub fn write_batch_record(
     }
 }
 
-pub fn begin_record_batch_header(
-    mut out: Bytes,
-    base_offset: i64,
-    compression: Compression,
-    last_offset_delta: i32,
-    base_timestamp: i64,
-    max_ts: i64,
-    producer_id: i64,
-    producer_epoch: i16,
-    base_sequence: i32,
-    rec_count: u64,
-) {
-    put_i64(mut out, base_offset)
+fn begin_record_batch_header(mut out: Bytes, meta: BatchHeaderMeta) {
+    put_i64(mut out, meta.base_offset)
     put_i32(mut out, 0i32)
     put_i32(mut out, -1i32)
     put_i8(mut out, 2i8)
     put_u32(mut out, 0u32)
-    let attrs: i16 = int.widen(compression_code(compression))
+    let attrs: i16 = int.widen(compression_code(meta.compression))
     put_i16(mut out, attrs)
-    put_i32(mut out, last_offset_delta)
-    put_i64(mut out, base_timestamp)
-    put_i64(mut out, max_ts)
-    put_i64(mut out, producer_id)
-    put_i16(mut out, producer_epoch)
-    put_i32(mut out, base_sequence)
-    put_i32(mut out, int.truncate::[u64, i32](rec_count))
+    put_i32(mut out, meta.last_offset_delta)
+    put_i64(mut out, meta.base_timestamp)
+    put_i64(mut out, meta.max_timestamp)
+    put_i64(mut out, meta.producer_id)
+    put_i16(mut out, meta.producer_epoch)
+    put_i32(mut out, meta.base_sequence)
+    put_i32(mut out, int.truncate::[u64, i32](meta.record_count))
 }
 
-pub fn finish_record_batch(mut out: Bytes, batch_start: u64) noalloc {
+fn finish_record_batch(mut out: Bytes, batch_start: u64) noalloc {
     let batch_end = list.len(out)
     let crc = crc32c.update(0u32, list.slice(out, batch_start + 21, batch_end))
     let batch_len: u32 = int.truncate::[u64, u32](batch_end - batch_start - 12)
@@ -757,75 +745,38 @@ pub fn finish_record_batch(mut out: Bytes, batch_start: u64) noalloc {
     list.set_word_be(mut out, batch_start + 17, crc)
 }
 
-pub fn encode_record_batch(
-    base_offset: i64,
-    compression: Compression,
-    producer_id: i64,
-    producer_epoch: i16,
-    base_sequence: i32,
-    base_timestamp: i64,
-    records: View[List[BatchRecord]],
+pub fn encode_batch_into(
+    meta: BatchHeaderMeta,
+    raw_len: u64,
+    write_records: scoped fn(mut Bytes),
     mut out: Bytes,
+    mut scratch_raw: Bytes,
+    mut lz4_scratch: Bytes,
+    mut zstd_enc: Option[std.zstd.Encoder],
 ) -> Result[(), WireError] {
-    let rec_count = list.len(records)
-    let mut raw_len = 0u64
-    let mut max_ts = base_timestamp
-    let mut last_offset_delta: i32 = 0
-    for i in 0u64 .. rec_count {
-        let r = records[i]
-        let rec_ts = int.wrapping_add(base_timestamp, r.timestamp_delta)
-        if i == 0 || rec_ts > max_ts {
-            max_ts = rec_ts
-        }
-        last_offset_delta = r.offset_delta
-        let blen = record_body_len(r.timestamp_delta, r.offset_delta, r.key, r.value, r.headers)
-        raw_len += zigzag32_len(int.truncate::[u64, i32](blen)) + blen
-    }
     let batch_start = list.len(out)
-    let reserve_extra = if let None = compression {
+    let reserve_extra = if let None = meta.compression {
         61 + raw_len
     } else {
         61 + raw_len / 2 + 64
     }
     list.reserve(mut out, reserve_extra)
-    begin_record_batch_header(
-        mut out,
-        base_offset,
-        compression,
-        last_offset_delta,
-        base_timestamp,
-        max_ts,
-        producer_id,
-        producer_epoch,
-        base_sequence,
-        rec_count,
-    )
-    if let None = compression {
-        for i in 0u64 .. rec_count {
-            let r = records[i]
-            write_batch_record(
-                mut out,
-                r.timestamp_delta,
-                r.offset_delta,
-                r.key,
-                r.value,
-                r.headers,
-            )
-        }
+    begin_record_batch_header(mut out, meta)
+    if let None = meta.compression {
+        write_records(mut out)
     } else {
-        let mut raw_records: Bytes = list.with_capacity(raw_len)
-        for i in 0u64 .. rec_count {
-            let r = records[i]
-            write_batch_record(
-                mut raw_records,
-                r.timestamp_delta,
-                r.offset_delta,
-                r.key,
-                r.value,
-                r.headers,
-            )
-        }
-        if let Error(e) = compress_payload(compression, view raw_records, mut out) {
+        list.clear(mut scratch_raw)
+        list.reserve(mut scratch_raw, raw_len)
+        write_records(mut scratch_raw)
+        if let Error(
+            e,
+        ) = compress_payload_with(
+            meta.compression,
+            view scratch_raw,
+            mut out,
+            mut lz4_scratch,
+            mut zstd_enc,
+        ) {
             list.truncate(mut out, batch_start)
             return Error(e)
         }
@@ -931,47 +882,28 @@ pub fn decode_batch_record(raw: View[Bytes], mut pos: u64) -> Result[BatchRecord
     ))
 }
 
-fn decode_record_list(
-    raw: View[Bytes],
-    expected_count: u64,
-) -> Result[List[BatchRecord], WireError] {
-    let total = list.len(raw)
-    if expected_count > MAX_RECORDS_PER_BATCH || expected_count > total / MIN_RECORD_WIRE_BYTES {
-        return Error(Truncated)
-    }
-    let mut pos = 0u64
-    let mut recs: List[BatchRecord] = list.with_capacity(expected_count)
-    for _ in 0u64 .. expected_count {
-        let rec = decode_batch_record(raw, mut pos)?
-        list.push(mut recs, take rec)
-    }
-    Ok(take recs)
-}
-
 pub type DecodedBatchHeader {
     base_offset: i64,
     partition_leader_epoch: i32,
     compression: Compression,
     is_control: bool,
+    last_offset_delta: i32,
     base_timestamp: i64,
     max_timestamp: i64,
     producer_id: i64,
     producer_epoch: i16,
     base_sequence: i32,
-    record_count: u64,
-    uses_scratch: bool,
-    raw_lo: u64,
-    raw_hi: u64
+    record_count: u64
 }
 
-pub fn decode_next_batch_header(
+fn decode_next_batch_header(
     data: View[Bytes],
     mut pos: u64,
     max_output: u64,
     allow_partial_tail: bool,
     mut raw_records: Bytes,
     mut zstd_dec: Option[std.zstd.Decoder],
-) -> Result[Option[DecodedBatchHeader], WireError] {
+) -> Result[Option[(DecodedBatchHeader, bool, u64, u64)], WireError] {
     let total = list.len(data)
     if pos >= total {
         return Ok(None)
@@ -1009,7 +941,7 @@ pub fn decode_next_batch_header(
         return Error(BadCrc)
     }
     let attrs = read_i16(data, mut pos)?
-    let _last_offset_delta = read_i32(data, mut pos)?
+    let last_offset_delta = read_i32(data, mut pos)?
     let base_ts = read_i64(data, mut pos)?
     let max_ts = read_i64(data, mut pos)?
     let producer_id = read_i64(data, mut pos)?
@@ -1041,66 +973,71 @@ pub fn decode_next_batch_header(
         )?
         true
     }
-    Ok(Some(DecodedBatchHeader(
-        base_offset: base_offset,
-        partition_leader_epoch: leader_epoch,
-        compression: comp,
-        is_control: is_control,
-        base_timestamp: base_ts,
-        max_timestamp: max_ts,
-        producer_id: producer_id,
-        producer_epoch: producer_epoch,
-        base_sequence: base_seq,
-        record_count: expected_recs,
-        uses_scratch: uses_scratch,
-        raw_lo: payload_lo,
-        raw_hi: batch_end,
+    Ok(Some((
+        DecodedBatchHeader(
+            base_offset: base_offset,
+            partition_leader_epoch: leader_epoch,
+            compression: comp,
+            is_control: is_control,
+            last_offset_delta: last_offset_delta,
+            base_timestamp: base_ts,
+            max_timestamp: max_ts,
+            producer_id: producer_id,
+            producer_epoch: producer_epoch,
+            base_sequence: base_seq,
+            record_count: expected_recs,
+        ),
+        uses_scratch,
+        payload_lo,
+        batch_end,
     )))
 }
 
-pub fn decode_record_batches(
+pub fn decode_batches_with(
     data: View[Bytes],
     max_output: u64,
     allow_partial_tail: bool,
-) -> Result[List[RecordBatch], WireError] {
-    let mut raw_records: Bytes = list.new()
-    let mut zstd_dec: Option[std.zstd.Decoder] = None
-    let mut pos = 0u64
-    let mut out: List[RecordBatch] = list.new()
-    while let Some(
-        hdr,
-    ) = decode_next_batch_header(
-        data,
-        mut pos,
-        max_output,
-        allow_partial_tail && list.len(out) > 0,
-        mut raw_records,
-        mut zstd_dec,
-    )? {
-        let records = if hdr.is_control {
-            list.new()
-        } else if hdr.uses_scratch {
-            decode_record_list(view raw_records, hdr.record_count)?
-        } else {
-            decode_record_list(list.slice(data, hdr.raw_lo, hdr.raw_hi), hdr.record_count)?
+    mut scratch_raw: Bytes,
+    mut zstd_dec: Option[std.zstd.Decoder],
+    on_event: scoped fn(DecodedBatchHeader, take Option[BatchRecord]),
+) -> Result[(), WireError] {
+    let mut bpos = 0u64
+    let mut has_batch = false
+    loop {
+        let Some(
+            (hdr, uses_scratch, raw_lo, raw_hi),
+        ) = decode_next_batch_header(
+            data,
+            mut bpos,
+            max_output,
+            allow_partial_tail && has_batch,
+            mut scratch_raw,
+            mut zstd_dec,
+        )? else {
+            break
         }
-        list.push(
-            mut out,
-            RecordBatch(
-                base_offset: hdr.base_offset,
-                partition_leader_epoch: hdr.partition_leader_epoch,
-                compression: hdr.compression,
-                is_control: hdr.is_control,
-                base_timestamp: hdr.base_timestamp,
-                max_timestamp: hdr.max_timestamp,
-                producer_id: hdr.producer_id,
-                producer_epoch: hdr.producer_epoch,
-                base_sequence: hdr.base_sequence,
-                records: take records,
-            ),
-        )
+        has_batch = true
+        if hdr.is_control {
+            on_event(hdr, None)
+            continue
+        }
+        let raw_view = if uses_scratch {
+            view scratch_raw
+        } else {
+            list.slice(data, raw_lo, raw_hi)
+        }
+        if hdr.record_count > MAX_RECORDS_PER_BATCH
+            || hdr.record_count > list.len(raw_view) / MIN_RECORD_WIRE_BYTES {
+            return Error(Truncated)
+        }
+        on_event(hdr, None)
+        let mut rpos = 0u64
+        for _ in 0u64 .. hdr.record_count {
+            let rec = decode_batch_record(raw_view, mut rpos)?
+            on_event(hdr, Some(take rec))
+        }
     }
-    Ok(take out)
+    Ok(())
 }
 
 pub fn encode_request_frame(
@@ -1473,16 +1410,6 @@ pub fn decode_init_producer_id_response(
     ))
 }
 
-pub type ProducePartitionReq {
-    partition: i32,
-    batch_bytes: Bytes
-}
-
-pub type ProduceTopicReq {
-    topic: String,
-    partitions: List[ProducePartitionReq]
-}
-
 pub type ProducePartitionResp {
     topic: String,
     partition: i32,
@@ -1536,41 +1463,6 @@ pub fn finish_produce_frame(version: i16, mut out: Bytes) {
     list.set_word_be(mut out, 0, frame_len)
 }
 
-pub fn encode_produce_request(
-    version: i16,
-    acks: i16,
-    timeout_ms: i32,
-    topics: View[List[ProduceTopicReq]],
-) -> Bytes {
-    let flex = version >= 9
-    let mut body: Bytes = list.new()
-    put_flex_nullable_string(mut body, flex, None)
-    put_i16(mut body, acks)
-    put_i32(mut body, timeout_ms)
-    put_flex_array_len(mut body, flex, list.len(topics))
-    for i in 0u64 .. list.len(topics) {
-        put_flex_string(mut body, flex, topics[i].topic)
-        let pcount = list.len(topics[i].partitions)
-        put_flex_array_len(mut body, flex, pcount)
-        for j in 0u64 .. pcount {
-            put_i32(mut body, topics[i].partitions[j].partition)
-            if flex {
-                put_compact_nullable_bytes(mut body, Some(view topics[i].partitions[j].batch_bytes))
-                put_empty_tags(mut body)
-            } else {
-                put_nullable_bytes(mut body, Some(view topics[i].partitions[j].batch_bytes))
-            }
-        }
-        if flex {
-            put_empty_tags(mut body)
-        }
-    }
-    if flex {
-        put_empty_tags(mut body)
-    }
-    take body
-}
-
 pub fn decode_produce_response(
     version: i16,
     data: View[Bytes],
@@ -1622,14 +1514,6 @@ pub fn decode_produce_response(
         skip_tags(data, mut pos)?
     }
     Ok(take out)
-}
-
-pub type FetchPartitionResp {
-    topic: String,
-    partition: i32,
-    error_code: i16,
-    high_watermark: i64,
-    records: Option[Bytes]
 }
 
 pub fn encode_fetch_request(
@@ -1770,33 +1654,6 @@ pub fn decode_fetch_response_spans(
     }
     if flex {
         skip_tags(data, mut pos)?
-    }
-    Ok((top_err, take out))
-}
-
-pub fn decode_fetch_response(
-    version: i16,
-    data: View[Bytes],
-    mut pos: u64,
-) -> Result[(i16, List[FetchPartitionResp]), WireError] {
-    let (top_err, spans) = decode_fetch_response_spans(version, data, mut pos)?
-    let mut out: List[FetchPartitionResp] = list.with_capacity(list.len(spans))
-    for i in 0u64 .. list.len(spans) {
-        let recs: Option[Bytes] = if spans[i].has_records {
-            Some(clone(list.slice(data, spans[i].records_lo, spans[i].records_hi)))
-        } else {
-            None
-        }
-        list.push(
-            mut out,
-            FetchPartitionResp(
-                topic: clone(spans[i].topic),
-                partition: spans[i].partition,
-                error_code: spans[i].error_code,
-                high_watermark: spans[i].high_watermark,
-                records: take recs,
-            ),
-        )
     }
     Ok((top_err, take out))
 }
