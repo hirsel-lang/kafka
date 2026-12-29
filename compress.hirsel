@@ -423,7 +423,7 @@ fn decompress_zstd_reusable(
         if hdr.window > 8388608 {
             return Error(OutputLimit)
         }
-        let wire_cap = int.saturating_add(int.saturating_mul(list.len(data), 16), 4096)
+        let wire_cap = int.saturating_add(int.saturating_mul(list.len(data), 64), 4096)
         let known_ok = match hdr.content_size {
             Some(cs) => {
                 if cs > max_output {
@@ -434,6 +434,7 @@ fn decompress_zstd_reusable(
             None => true,
         }
         if known_ok
+            && list.len(data) > hdr.header_len
             && hdr.window <= ZSTD_REUSE_MAX_WINDOW
             && list.len(data) <= ZSTD_REUSE_MAX_BYTES
             && option.is_none(hdr.dictionary_id) {

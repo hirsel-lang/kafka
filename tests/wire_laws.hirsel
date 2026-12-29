@@ -68,11 +68,20 @@ fn decode_batches_collect(
         allow_partial_tail,
         mut scratch,
         mut zd,
-        scoped fn(hdr: wire.DecodedBatchHeader, take rec_opt: Option[wire.BatchRecord]) {
-            match take rec_opt {
-                None => list.push(mut hdrs, hdr),
-                Some(take rec) => list.push(mut recs, take rec),
+        scoped fn(
+            hdr: wire.DecodedBatchHeader,
+            raw_view: View[Bytes],
+        ) -> Result[(), wire.WireError] {
+            list.push(mut hdrs, hdr)
+            if hdr.is_control {
+                return Ok(())
             }
+            let mut rpos = 0u64
+            for _ in 0u64 .. hdr.record_count {
+                let rec = wire.decode_batch_record(raw_view, mut rpos)?
+                list.push(mut recs, take rec)
+            }
+            Ok(())
         },
     )?
     Ok((take hdrs, take recs))

@@ -239,13 +239,18 @@ pub fn read_uvarint64(data: View[Bytes], mut pos: u64) -> Result[u64, WireError]
 }
 
 pub fn read_zigzag32(data: View[Bytes], mut pos: u64) -> Result[i32, WireError] noalloc {
-    if pos >= list.len(data) {
+    let n = list.len(data)
+    if pos >= n {
         return Error(Truncated)
     }
     let b0 = data[pos]
     pos += 1
     let u = if (b0 & 0x80u8) == 0 {
         int.widen::[u8, u32](b0)
+    } else if pos < n && (data[pos] & 0x80u8) == 0 {
+        let b1 = data[pos]
+        pos += 1
+        int.widen::[u8, u32](b0 & 0x7fu8) | (int.widen::[u8, u32](b1) << 7)
     } else {
         read_uvarint32_slow(data, mut pos, int.widen::[u8, u32](b0 & 0x7fu8))?
     }
@@ -255,13 +260,18 @@ pub fn read_zigzag32(data: View[Bytes], mut pos: u64) -> Result[i32, WireError] 
 }
 
 pub fn read_zigzag64(data: View[Bytes], mut pos: u64) -> Result[i64, WireError] noalloc {
-    if pos >= list.len(data) {
+    let n = list.len(data)
+    if pos >= n {
         return Error(Truncated)
     }
     let b0 = data[pos]
     pos += 1
     let u = if (b0 & 0x80u8) == 0 {
         int.widen::[u8, u64](b0)
+    } else if pos < n && (data[pos] & 0x80u8) == 0 {
+        let b1 = data[pos]
+        pos += 1
+        int.widen::[u8, u64](b0 & 0x7fu8) | (int.widen::[u8, u64](b1) << 7)
     } else {
         read_uvarint64_slow(data, mut pos, int.widen::[u8, u64](b0 & 0x7fu8))?
     }
@@ -787,7 +797,17 @@ pub fn encode_batch_into(
 
 pub fn decode_batch_record(raw: View[Bytes], mut pos: u64) -> Result[BatchRecord, WireError] {
     let total = list.len(raw)
-    let rec_len = read_zigzag32(raw, mut pos)?
+    let rec_len: i32 = if pos < total && (raw[pos] & 0x80u8) == 0 {
+        let u: u32 = int.widen(raw[pos])
+        pos += 1
+        int.truncate::[u32, i32](u >> 1) ^ (0i32 - int.truncate::[u32, i32](u & 1u32))
+    } else if pos + 1 < total && (raw[pos + 1] & 0x80u8) == 0 {
+        let u: u32 = int.widen(raw[pos] & 0x7fu8) | (int.widen(raw[pos + 1]) << 7)
+        pos += 2
+        int.truncate::[u32, i32](u >> 1) ^ (0i32 - int.truncate::[u32, i32](u & 1u32))
+    } else {
+        read_zigzag32(raw, mut pos)?
+    }
     if rec_len < 0 {
         return Error(BadFrame)
     }
@@ -796,46 +816,115 @@ pub fn decode_batch_record(raw: View[Bytes], mut pos: u64) -> Result[BatchRecord
         return Error(Truncated)
     }
     let rec_end = pos + ulen
-    let rec_slice = list.slice(raw, pos, rec_end)
+    let mut rpos = pos
     pos = rec_end
-    let mut rpos = 0u64
-    let _attrs = read_i8(rec_slice, mut rpos)?
-    let ts_delta = read_zigzag64(rec_slice, mut rpos)?
-    let off_delta = read_zigzag32(rec_slice, mut rpos)?
-    let key_len = read_zigzag32(rec_slice, mut rpos)?
+    if rpos >= rec_end {
+        return Error(Truncated)
+    }
+    rpos += 1 // record attributes byte
+    let ts_delta: i64 = if rpos < rec_end && (raw[rpos] & 0x80u8) == 0 {
+        let u: u64 = int.widen(raw[rpos])
+        rpos += 1
+        int.truncate::[u64, i64](u >> 1) ^ (0i64 - int.truncate::[u64, i64](u & 1u64))
+    } else if rpos + 1 < rec_end && (raw[rpos + 1] & 0x80u8) == 0 {
+        let u: u64 = int.widen(raw[rpos] & 0x7fu8) | (int.widen(raw[rpos + 1]) << 7)
+        rpos += 2
+        int.truncate::[u64, i64](u >> 1) ^ (0i64 - int.truncate::[u64, i64](u & 1u64))
+    } else {
+        let rec_slice = list.slice(raw, rpos, rec_end)
+        let mut sub = 0u64
+        let v = read_zigzag64(rec_slice, mut sub)?
+        rpos += sub
+        v
+    }
+    let off_delta: i32 = if rpos < rec_end && (raw[rpos] & 0x80u8) == 0 {
+        let u: u32 = int.widen(raw[rpos])
+        rpos += 1
+        int.truncate::[u32, i32](u >> 1) ^ (0i32 - int.truncate::[u32, i32](u & 1u32))
+    } else if rpos + 1 < rec_end && (raw[rpos + 1] & 0x80u8) == 0 {
+        let u: u32 = int.widen(raw[rpos] & 0x7fu8) | (int.widen(raw[rpos + 1]) << 7)
+        rpos += 2
+        int.truncate::[u32, i32](u >> 1) ^ (0i32 - int.truncate::[u32, i32](u & 1u32))
+    } else {
+        let rec_slice = list.slice(raw, rpos, rec_end)
+        let mut sub = 0u64
+        let v = read_zigzag32(rec_slice, mut sub)?
+        rpos += sub
+        v
+    }
+    let key_len: i32 = if rpos < rec_end && (raw[rpos] & 0x80u8) == 0 {
+        let u: u32 = int.widen(raw[rpos])
+        rpos += 1
+        int.truncate::[u32, i32](u >> 1) ^ (0i32 - int.truncate::[u32, i32](u & 1u32))
+    } else if rpos + 1 < rec_end && (raw[rpos + 1] & 0x80u8) == 0 {
+        let u: u32 = int.widen(raw[rpos] & 0x7fu8) | (int.widen(raw[rpos + 1]) << 7)
+        rpos += 2
+        int.truncate::[u32, i32](u >> 1) ^ (0i32 - int.truncate::[u32, i32](u & 1u32))
+    } else {
+        let rec_slice = list.slice(raw, rpos, rec_end)
+        let mut sub = 0u64
+        let v = read_zigzag32(rec_slice, mut sub)?
+        rpos += sub
+        v
+    }
     let key: Option[Bytes] = if key_len == -1 {
         None
     } else if key_len < -1 {
         return Error(BadFrame)
     } else {
         let kl: u64 = int.widen(int.truncate::[i32, u32](key_len))
-        if kl > list.len(rec_slice) - rpos {
+        if kl > rec_end - rpos {
             return Error(Truncated)
         }
-        let k = clone(list.slice(rec_slice, rpos, rpos + kl))
+        let k = clone(list.slice(raw, rpos, rpos + kl))
         rpos += kl
         Some(take k)
     }
-    let val_len = read_zigzag32(rec_slice, mut rpos)?
+    let val_len: i32 = if rpos < rec_end && (raw[rpos] & 0x80u8) == 0 {
+        let u: u32 = int.widen(raw[rpos])
+        rpos += 1
+        int.truncate::[u32, i32](u >> 1) ^ (0i32 - int.truncate::[u32, i32](u & 1u32))
+    } else if rpos + 1 < rec_end && (raw[rpos + 1] & 0x80u8) == 0 {
+        let u: u32 = int.widen(raw[rpos] & 0x7fu8) | (int.widen(raw[rpos + 1]) << 7)
+        rpos += 2
+        int.truncate::[u32, i32](u >> 1) ^ (0i32 - int.truncate::[u32, i32](u & 1u32))
+    } else {
+        let rec_slice = list.slice(raw, rpos, rec_end)
+        let mut sub = 0u64
+        let v = read_zigzag32(rec_slice, mut sub)?
+        rpos += sub
+        v
+    }
     let value: Option[Bytes] = if val_len == -1 {
         None
     } else if val_len < -1 {
         return Error(BadFrame)
     } else {
         let vl: u64 = int.widen(int.truncate::[i32, u32](val_len))
-        if vl > list.len(rec_slice) - rpos {
+        if vl > rec_end - rpos {
             return Error(Truncated)
         }
-        let v = clone(list.slice(rec_slice, rpos, rpos + vl))
+        let v = clone(list.slice(raw, rpos, rpos + vl))
         rpos += vl
         Some(take v)
     }
-    let hcount = read_zigzag32(rec_slice, mut rpos)?
+    if rpos < rec_end && raw[rpos] == 0u8 {
+        return Ok(BatchRecord(
+            offset_delta: off_delta,
+            timestamp_delta: ts_delta,
+            key: take key,
+            value: take value,
+            headers: list.new(),
+        ))
+    }
+    let rec_slice = list.slice(raw, rpos, rec_end)
+    let mut hpos = 0u64
+    let hcount = read_zigzag32(rec_slice, mut hpos)?
     if hcount < 0 {
         return Error(BadFrame)
     }
     let hc: u64 = int.widen(int.truncate::[i32, u32](hcount))
-    if hc > (list.len(rec_slice) - rpos) / MIN_HEADER_WIRE_BYTES {
+    if hc > 0 && hc > (list.len(rec_slice) - hpos) / MIN_HEADER_WIRE_BYTES {
         return Error(Truncated)
     }
     let mut headers: List[(String, Option[Bytes])] = if hc == 0 {
@@ -844,31 +933,31 @@ pub fn decode_batch_record(raw: View[Bytes], mut pos: u64) -> Result[BatchRecord
         list.with_capacity(hc)
     }
     for _ in 0u64 .. hc {
-        let hk_len = read_zigzag32(rec_slice, mut rpos)?
+        let hk_len = read_zigzag32(rec_slice, mut hpos)?
         if hk_len < 0 {
             return Error(BadFrame)
         }
         let hkl: u64 = int.widen(int.truncate::[i32, u32](hk_len))
-        if hkl > list.len(rec_slice) - rpos {
+        if hkl > list.len(rec_slice) - hpos {
             return Error(Truncated)
         }
-        let hk_slice = list.slice(rec_slice, rpos, rpos + hkl)
-        rpos += hkl
+        let hk_slice = list.slice(rec_slice, hpos, hpos + hkl)
+        hpos += hkl
         let Ok(hk) = string.from_utf8(clone(hk_slice)) else {
             return Error(BadUtf8)
         }
-        let hv_len = read_zigzag32(rec_slice, mut rpos)?
+        let hv_len = read_zigzag32(rec_slice, mut hpos)?
         let hv: Option[Bytes] = if hv_len == -1 {
             None
         } else if hv_len < -1 {
             return Error(BadFrame)
         } else {
             let hvl: u64 = int.widen(int.truncate::[i32, u32](hv_len))
-            if hvl > list.len(rec_slice) - rpos {
+            if hvl > list.len(rec_slice) - hpos {
                 return Error(Truncated)
             }
-            let hb = clone(list.slice(rec_slice, rpos, rpos + hvl))
-            rpos += hvl
+            let hb = clone(list.slice(rec_slice, hpos, hpos + hvl))
+            hpos += hvl
             Some(take hb)
         }
         list.push(mut headers, (take hk, take hv))
@@ -999,7 +1088,7 @@ pub fn decode_batches_with(
     allow_partial_tail: bool,
     mut scratch_raw: Bytes,
     mut zstd_dec: Option[std.zstd.Decoder],
-    on_event: scoped fn(DecodedBatchHeader, take Option[BatchRecord]),
+    on_batch: scoped fn(DecodedBatchHeader, View[Bytes]) -> Result[(), WireError],
 ) -> Result[(), WireError] {
     let mut bpos = 0u64
     let mut has_batch = false
@@ -1018,7 +1107,7 @@ pub fn decode_batches_with(
         }
         has_batch = true
         if hdr.is_control {
-            on_event(hdr, None)
+            on_batch(hdr, list.slice(data, raw_hi, raw_hi))?
             continue
         }
         let raw_view = if uses_scratch {
@@ -1030,12 +1119,7 @@ pub fn decode_batches_with(
             || hdr.record_count > list.len(raw_view) / MIN_RECORD_WIRE_BYTES {
             return Error(Truncated)
         }
-        on_event(hdr, None)
-        let mut rpos = 0u64
-        for _ in 0u64 .. hdr.record_count {
-            let rec = decode_batch_record(raw_view, mut rpos)?
-            on_event(hdr, Some(take rec))
-        }
+        on_batch(hdr, raw_view)?
     }
     Ok(())
 }

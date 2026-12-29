@@ -437,13 +437,19 @@ fn broker2_task(take listener: Listener, p1: u16, p2: u16) waits {
                     false,
                     mut scratch,
                     mut zdec,
-                    scoped fn(h: wire.DecodedBatchHeader, take rec_opt: Option[wire.BatchRecord]) {
-                        match take rec_opt {
-                            None => list.push(mut hdrs, h),
-                            Some(_) => {
+                    scoped fn(
+                        h: wire.DecodedBatchHeader,
+                        raw_view: View[Bytes],
+                    ) -> Result[(), wire.WireError] {
+                        list.push(mut hdrs, h)
+                        if !h.is_control {
+                            let mut rpos = 0u64
+                            for _ in 0u64 .. h.record_count {
+                                let _ = wire.decode_batch_record(raw_view, mut rpos)?
                                 rec_seen += 1
-                            },
+                            }
                         }
+                        Ok(())
                     },
                 ))
                 assert(list.len(hdrs) == 1)

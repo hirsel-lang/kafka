@@ -1429,38 +1429,40 @@ pub fn fetch(
                     mut c.zstd_dec,
                     scoped fn(
                         hdr: wire.DecodedBatchHeader,
-                        take rec_opt: Option[wire.BatchRecord],
-                    ) {
-                        let Some(take rec) = take rec_opt else {
-                            if !hdr.is_control {
-                                list.reserve(mut out, hdr.record_count)
-                            }
-                            return
+                        raw_view: View[Bytes],
+                    ) -> Result[(), wire.WireError] {
+                        if hdr.is_control {
+                            return Ok(())
                         }
-                        let wire.BatchRecord(
-                            offset_delta: od,
-                            timestamp_delta: td,
-                            key: take rec_key,
-                            value: take rec_val,
-                            headers: take rec_hdrs,
-                        ) = take rec
-                        let abs_off = int.wrapping_add(hdr.base_offset, int.widen(od))
-                        if abs_off < offset {
-                            return
-                        }
-                        let abs_ts = int.wrapping_add(hdr.base_timestamp, td)
-                        list.push(
-                            mut out,
-                            FetchRecord(
-                                topic: clone(topic),
-                                partition: partition,
-                                offset: abs_off,
-                                timestamp_ms: abs_ts,
+                        list.reserve(mut out, hdr.record_count)
+                        let mut rpos = 0u64
+                        for _ in 0u64 .. hdr.record_count {
+                            let wire.BatchRecord(
+                                offset_delta: od,
+                                timestamp_delta: td,
                                 key: take rec_key,
                                 value: take rec_val,
                                 headers: take rec_hdrs,
-                            ),
-                        )
+                            ) = wire.decode_batch_record(raw_view, mut rpos)?
+                            let abs_off = int.wrapping_add(hdr.base_offset, int.widen(od))
+                            if abs_off < offset {
+                                continue
+                            }
+                            let abs_ts = int.wrapping_add(hdr.base_timestamp, td)
+                            list.push(
+                                mut out,
+                                FetchRecord(
+                                    topic: clone(topic),
+                                    partition: partition,
+                                    offset: abs_off,
+                                    timestamp_ms: abs_ts,
+                                    key: take rec_key,
+                                    value: take rec_val,
+                                    headers: take rec_hdrs,
+                                ),
+                            )
+                        }
+                        Ok(())
                     },
                 ) {
                     trim_buf(mut c.rx_buf)
