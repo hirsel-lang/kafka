@@ -77,7 +77,13 @@ const XERIAL_CHUNK_SIZE: u64 = 32768
 
 const LZ4_FRAME_MAGIC: u32 = 0x184d2204u32
 
+const LZ4_HEADER_CHECKSUM: u8 = 0xa7u8
+
 const LZ4_BLOCK_SIZE: u64 = 65536
+
+const ZSTD_REUSE_WINDOW_LOG: u8 = 20
+
+const ZSTD_REUSE_MAX_BYTES: u64 = 1048576
 
 fn has_xerial_header(data: View[Bytes]) -> bool noalloc {
     if list.len(data) < 16 {
@@ -112,7 +118,7 @@ fn compress_xerial_snappy(data: View[Bytes], mut out: Bytes) -> Result[(), WireE
     while at < total {
         let end = order.min(at + XERIAL_CHUNK_SIZE, total)
         list.clear(mut tmp)
-        let Ok(()) = snappy.encode_into(clone(list.slice(data, at, end)), mut tmp) else {
+        let Ok(()) = snappy.encode_into(list.slice(data, at, end), mut tmp) else {
             return Error(CompressionFailed)
         }
         list.put_word_be(mut out, int.truncate::[u64, u32](list.len(tmp)))
@@ -129,7 +135,7 @@ fn decompress_snappy_kafka(
 ) -> Result[(), WireError] {
     let start = list.len(out)
     if !has_xerial_header(data) {
-        match snappy.decode_into(clone(data), max_output, mut out) {
+        match snappy.decode_into(data, max_output, mut out) {
             Ok(()) => return Ok(()),
             Error(snappy.OutputLimit) => {
                 list.truncate(mut out, start)
@@ -161,7 +167,7 @@ fn decompress_snappy_kafka(
         }
         let written = list.len(out) - start
         let budget = max_output - written
-        match snappy.decode_into(clone(list.slice(data, at, at + chunk_len)), budget, mut out) {
+        match snappy.decode_into(list.slice(data, at, at + chunk_len), budget, mut out) {
             Ok(()) => {},
             Error(snappy.OutputLimit) => {
                 list.truncate(mut out, start)
@@ -183,31 +189,35 @@ fn decompress_snappy_kafka(
 }
 
 fn compress_lz4_frame(data: View[Bytes], mut out: Bytes) -> Result[(), WireError] {
+    let total = list.len(data)
+    list.reserve(mut out, 15 + total / 2)
     list.put_word_le(mut out, LZ4_FRAME_MAGIC)
-    let header_desc: Bytes = [0x64u8, 0x40u8]
-    let hc: u8 = int.truncate((xxhash32(view header_desc, 0u32) >> 8) & 0xff)
     list.push(mut out, 0x64u8)
     list.push(mut out, 0x40u8)
-    list.push(mut out, hc)
-    let total = list.len(data)
-    let mut at = 0u64
-    while at < total {
-        let end = order.min(at + LZ4_BLOCK_SIZE, total)
-        let raw_len = end - at
-        let raw_slice = clone(list.slice(data, at, end))
-        let Ok(compressed) = lz4.compress_default(clone(raw_slice)) else {
-            return Error(CompressionFailed)
+    list.push(mut out, LZ4_HEADER_CHECKSUM)
+    if total > 0 {
+        let block_cap = order.min(total, LZ4_BLOCK_SIZE)
+        let mut scratch: Bytes = list.new()
+        list.fill(mut scratch, lz4.compress_bound(block_cap), 0u8)
+        let mut at = 0u64
+        while at < total {
+            let end = order.min(at + LZ4_BLOCK_SIZE, total)
+            let raw_len = end - at
+            let raw_slice = list.slice(data, at, end)
+            let Ok(n) = lz4.compress_default_to(raw_slice, mut scratch) else {
+                return Error(CompressionFailed)
+            }
+            if n < raw_len {
+                let blen: u32 = int.truncate(n)
+                list.put_word_le(mut out, blen)
+                list.append(mut out, list.slice(scratch, 0, n))
+            } else {
+                let blen: u32 = int.truncate(raw_len) | 0x80000000u32
+                list.put_word_le(mut out, blen)
+                list.append(mut out, raw_slice)
+            }
+            at = end
         }
-        if list.len(compressed) < raw_len {
-            let blen: u32 = int.truncate(list.len(compressed))
-            list.put_word_le(mut out, blen)
-            list.append(mut out, compressed)
-        } else {
-            let blen: u32 = int.truncate(raw_len) | 0x80000000u32
-            list.put_word_le(mut out, blen)
-            list.append(mut out, raw_slice)
-        }
-        at = end
     }
     list.put_word_le(mut out, 0u32)
     let content_hash = xxhash32(data, 0u32)
@@ -280,6 +290,12 @@ fn decompress_lz4_frame(
         return Error(BadCrc)
     }
     at += 1
+    match declared_size {
+        Some(sz) => list.reserve(mut out, sz),
+        None => if total > 11 {
+            list.reserve(mut out, order.min(total * 3, max_output))
+        },
+    }
     loop {
         if total - at < 4 {
             list.truncate(mut out, start)
@@ -326,7 +342,7 @@ fn decompress_lz4_frame(
             list.append(mut out, block_slice)
         } else {
             let block_limit = order.min(max_block, budget)
-            match lz4.decompress_into(clone(block_slice), block_limit, mut out) {
+            match lz4.decompress_into(block_slice, block_limit, mut out) {
                 Ok(()) => {},
                 Error(lz4.OutputLimit) => {
                     list.truncate(mut out, start)
@@ -362,6 +378,75 @@ fn decompress_lz4_frame(
     Ok(())
 }
 
+fn map_zstd_error(e: std.zstd.Error) -> WireError noalloc {
+    match e {
+        std.zstd.Data(std.zstd.TooLarge | std.zstd.WindowTooLarge(..)) => OutputLimit,
+        std.zstd.Data(
+            std.zstd.Truncated
+                | std.zstd.BadMagic
+                | std.zstd.ReservedBit
+                | std.zstd.Corrupt
+                | std.zstd.BlockOversize
+                | std.zstd.Checksum
+                | std.zstd.ContentSize
+                | std.zstd.TrailingData(..),
+        ) => CompressionFailed,
+    }
+}
+
+fn decompress_zstd_reusable(
+    data: View[Bytes],
+    max_output: u64,
+    mut out: Bytes,
+    mut zstd_dec: Option[std.zstd.Decoder],
+) -> Result[(), WireError] {
+    let start = list.len(out)
+    if let Ok(hdr) = std.zstd.inspect_header(data) {
+        if hdr.window > 8388608 {
+            return Error(OutputLimit)
+        }
+        if let Some(cs) = hdr.content_size {
+            if cs > max_output {
+                return Error(OutputLimit)
+            }
+            if cs <= ZSTD_REUSE_MAX_BYTES
+                && hdr.window <= ZSTD_REUSE_MAX_BYTES
+                && list.len(data) <= ZSTD_REUSE_MAX_BYTES
+                && option.is_none(hdr.dictionary_id) {
+                if option.is_none(zstd_dec) {
+                    if let Ok(
+                        take d,
+                    ) = std.zstd.try_decoder(
+                        ZSTD_REUSE_WINDOW_LOG,
+                        ZSTD_REUSE_MAX_BYTES,
+                        ZSTD_REUSE_MAX_BYTES,
+                    ) {
+                        zstd_dec = Some(take d)
+                    }
+                }
+                if let Some(mut d) = zstd_dec {
+                    list.reserve(mut out, cs)
+                    std.zstd.reset_decoder(mut d, cs)
+                    match std.zstd.decode_frame(mut d, mut out, data) {
+                        Ok(()) => return Ok(()),
+                        Error(e) => {
+                            list.truncate(mut out, start)
+                            return Error(map_zstd_error(e))
+                        },
+                    }
+                }
+            }
+        }
+    }
+    match std.zstd.decode(mut out, data, max_output, 8388608) {
+        Ok(()) => Ok(()),
+        Error(e) => {
+            list.truncate(mut out, start)
+            Error(map_zstd_error(e))
+        },
+    }
+}
+
 pub fn compress_payload(
     codec: Compression,
     data: View[Bytes],
@@ -375,7 +460,7 @@ pub fn compress_payload(
         },
         Gzip => match std.flate.checked_level(6) {
             Some(lvl) => {
-                std.flate.encode(mut out, std.flate.Gzip, clone(data), lvl)
+                std.flate.encode(mut out, std.flate.Gzip, data, lvl)
                 Ok(())
             },
             None => Error(CompressionFailed),
@@ -384,7 +469,7 @@ pub fn compress_payload(
         Lz4 => compress_lz4_frame(data, mut out),
         Zstd => match std.zstd.checked_level(3) {
             Some(lvl) => {
-                std.zstd.encode(mut out, clone(data), lvl)
+                std.zstd.encode(mut out, data, lvl)
                 Ok(())
             },
             None => Error(CompressionFailed),
@@ -397,11 +482,12 @@ pub fn compress_payload(
     Ok(())
 }
 
-pub fn decompress_payload(
+pub fn decompress_payload_with(
     codec: Compression,
     data: View[Bytes],
     max_output: u64,
     mut out: Bytes,
+    mut zstd_dec: Option[std.zstd.Decoder],
 ) -> Result[(), WireError] {
     let start = list.len(out)
     match codec {
@@ -412,7 +498,7 @@ pub fn decompress_payload(
             list.append(mut out, data)
             Ok(())
         },
-        Gzip => match std.flate.decode(mut out, std.flate.Gzip, clone(data), max_output) {
+        Gzip => match std.flate.decode(mut out, std.flate.Gzip, data, max_output) {
             Ok(()) => Ok(()),
             Error(std.flate.Data(std.flate.TooLarge)) => {
                 list.truncate(mut out, start)
@@ -433,28 +519,28 @@ pub fn decompress_payload(
         },
         Snappy => decompress_snappy_kafka(data, max_output, mut out),
         Lz4 => decompress_lz4_frame(data, max_output, mut out),
-        Zstd => match std.zstd.decode(mut out, clone(data), max_output, 8388608) {
+        Zstd => decompress_zstd_reusable(data, max_output, mut out, mut zstd_dec),
+    }
+}
+
+pub fn decompress_payload(
+    codec: Compression,
+    data: View[Bytes],
+    max_output: u64,
+    mut out: Bytes,
+) -> Result[(), WireError] {
+    if let Zstd = codec {
+        let start = list.len(out)
+        match std.zstd.decode(mut out, data, max_output, 8388608) {
             Ok(()) => Ok(()),
-            Error(std.zstd.Data(std.zstd.TooLarge | std.zstd.WindowTooLarge(..))) => {
+            Error(e) => {
                 list.truncate(mut out, start)
-                Error(OutputLimit)
+                Error(map_zstd_error(e))
             },
-            Error(
-                std.zstd.Data(
-                    std.zstd.Truncated
-                        | std.zstd.BadMagic
-                        | std.zstd.ReservedBit
-                        | std.zstd.Corrupt
-                        | std.zstd.BlockOversize
-                        | std.zstd.Checksum
-                        | std.zstd.ContentSize
-                        | std.zstd.TrailingData(..),
-                ),
-            ) => {
-                list.truncate(mut out, start)
-                Error(CompressionFailed)
-            },
-        },
+        }
+    } else {
+        let mut zd: Option[std.zstd.Decoder] = None
+        decompress_payload_with(codec, data, max_output, mut out, mut zd)
     }
 }
 

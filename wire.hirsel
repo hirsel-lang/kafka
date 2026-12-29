@@ -66,7 +66,7 @@ pub fn put_u32(mut out: Bytes, v: u32) {
     list.put_word_be(mut out, v)
 }
 
-pub fn put_uvarint(mut out: Bytes, v: u64) {
+fn put_uvarint_slow(mut out: Bytes, v: u64) {
     let mut rem = v
     while rem >= 0x80u64 {
         list.push(mut out, int.truncate::[u64, u8]((rem & 0x7fu64) | 0x80u64))
@@ -75,14 +75,30 @@ pub fn put_uvarint(mut out: Bytes, v: u64) {
     list.push(mut out, int.truncate::[u64, u8](rem))
 }
 
+pub fn put_uvarint(mut out: Bytes, v: u64) {
+    if v < 0x80u64 {
+        list.push(mut out, int.truncate::[u64, u8](v))
+        return
+    }
+    put_uvarint_slow(mut out, v)
+}
+
 pub fn put_zigzag32(mut out: Bytes, v: i32) {
     let encoded: u32 = int.truncate::[i32, u32]((v << 1) ^ (v >> 31))
-    put_uvarint(mut out, int.widen(encoded))
+    if encoded < 0x80u32 {
+        list.push(mut out, int.truncate::[u32, u8](encoded))
+        return
+    }
+    put_uvarint_slow(mut out, int.widen(encoded))
 }
 
 pub fn put_zigzag64(mut out: Bytes, v: i64) {
     let encoded: u64 = int.truncate::[i64, u64]((v << 1) ^ (v >> 63))
-    put_uvarint(mut out, encoded)
+    if encoded < 0x80u64 {
+        list.push(mut out, int.truncate::[u64, u8](encoded))
+        return
+    }
+    put_uvarint_slow(mut out, encoded)
 }
 
 pub fn read_u8(data: View[Bytes], mut pos: u64) -> Result[u8, WireError] noalloc {
@@ -136,11 +152,15 @@ pub fn read_i64(data: View[Bytes], mut pos: u64) -> Result[i64, WireError] noall
     Ok(int.truncate::[u64, i64](u))
 }
 
-pub fn read_uvarint32(data: View[Bytes], mut pos: u64) -> Result[u32, WireError] noalloc {
+fn read_uvarint32_slow(
+    data: View[Bytes],
+    mut pos: u64,
+    first: u32,
+) -> Result[u32, WireError] noalloc {
     let n = list.len(data)
-    let mut acc: u32 = 0
-    let mut shift: u32 = 0
-    let mut count: u32 = 0
+    let mut acc: u32 = first
+    let mut shift: u32 = 7
+    let mut count: u32 = 1
     while count < 5 {
         if pos >= n {
             return Error(Truncated)
@@ -160,11 +180,27 @@ pub fn read_uvarint32(data: View[Bytes], mut pos: u64) -> Result[u32, WireError]
     Error(BadVarint)
 }
 
-pub fn read_uvarint64(data: View[Bytes], mut pos: u64) -> Result[u64, WireError] noalloc {
+pub fn read_uvarint32(data: View[Bytes], mut pos: u64) -> Result[u32, WireError] noalloc {
+    if pos >= list.len(data) {
+        return Error(Truncated)
+    }
+    let b0 = data[pos]
+    pos += 1
+    if (b0 & 0x80u8) == 0 {
+        return Ok(int.widen::[u8, u32](b0))
+    }
+    read_uvarint32_slow(data, mut pos, int.widen::[u8, u32](b0 & 0x7fu8))
+}
+
+fn read_uvarint64_slow(
+    data: View[Bytes],
+    mut pos: u64,
+    first: u64,
+) -> Result[u64, WireError] noalloc {
     let n = list.len(data)
-    let mut acc: u64 = 0
-    let mut shift: u64 = 0
-    let mut count: u32 = 0
+    let mut acc: u64 = first
+    let mut shift: u64 = 7
+    let mut count: u32 = 1
     while count < 10 {
         if pos >= n {
             return Error(Truncated)
@@ -182,6 +218,18 @@ pub fn read_uvarint64(data: View[Bytes], mut pos: u64) -> Result[u64, WireError]
         count += 1
     }
     Error(BadVarint)
+}
+
+pub fn read_uvarint64(data: View[Bytes], mut pos: u64) -> Result[u64, WireError] noalloc {
+    if pos >= list.len(data) {
+        return Error(Truncated)
+    }
+    let b0 = data[pos]
+    pos += 1
+    if (b0 & 0x80u8) == 0 {
+        return Ok(int.widen::[u8, u64](b0))
+    }
+    read_uvarint64_slow(data, mut pos, int.widen::[u8, u64](b0 & 0x7fu8))
 }
 
 pub fn read_zigzag32(data: View[Bytes], mut pos: u64) -> Result[i32, WireError] noalloc {
@@ -276,9 +324,6 @@ pub fn read_string(data: View[Bytes], mut pos: u64) -> Result[String, WireError]
     }
     let slice = list.slice(data, pos, pos + ulen)
     pos += ulen
-    if let Error(_) = std.utf8.validate(slice) {
-        return Error(BadUtf8)
-    }
     let Ok(s) = string.from_utf8(clone(slice)) else {
         return Error(BadUtf8)
     }
@@ -299,9 +344,6 @@ pub fn read_nullable_string(data: View[Bytes], mut pos: u64) -> Result[Option[St
     }
     let slice = list.slice(data, pos, pos + ulen)
     pos += ulen
-    if let Error(_) = std.utf8.validate(slice) {
-        return Error(BadUtf8)
-    }
     let Ok(s) = string.from_utf8(clone(slice)) else {
         return Error(BadUtf8)
     }
@@ -319,9 +361,6 @@ pub fn read_compact_string(data: View[Bytes], mut pos: u64) -> Result[String, Wi
     }
     let slice = list.slice(data, pos, pos + ulen)
     pos += ulen
-    if let Error(_) = std.utf8.validate(slice) {
-        return Error(BadUtf8)
-    }
     let Ok(s) = string.from_utf8(clone(slice)) else {
         return Error(BadUtf8)
     }
@@ -342,9 +381,6 @@ pub fn read_compact_nullable_string(
     }
     let slice = list.slice(data, pos, pos + ulen)
     pos += ulen
-    if let Error(_) = std.utf8.validate(slice) {
-        return Error(BadUtf8)
-    }
     let Ok(s) = string.from_utf8(clone(slice)) else {
         return Error(BadUtf8)
     }
@@ -517,6 +553,133 @@ pub type RecordBatch {
     records: List[BatchRecord]
 }
 
+fn uvarint_len(v: u64) -> u64 noalloc {
+    if v < (1u64 << 7) {
+        1
+    } else if v < (1u64 << 14) {
+        2
+    } else if v < (1u64 << 21) {
+        3
+    } else if v < (1u64 << 28) {
+        4
+    } else if v < (1u64 << 35) {
+        5
+    } else if v < (1u64 << 42) {
+        6
+    } else if v < (1u64 << 49) {
+        7
+    } else if v < (1u64 << 56) {
+        8
+    } else if v < (1u64 << 63) {
+        9
+    } else {
+        10
+    }
+}
+
+fn zigzag32_len(v: i32) -> u64 noalloc {
+    let encoded: u32 = int.truncate::[i32, u32]((v << 1) ^ (v >> 31))
+    uvarint_len(int.widen(encoded))
+}
+
+fn zigzag64_len(v: i64) -> u64 noalloc {
+    let encoded: u64 = int.truncate::[i64, u64]((v << 1) ^ (v >> 63))
+    uvarint_len(encoded)
+}
+
+fn record_body_len(
+    ts_delta: i64,
+    off_delta: i32,
+    key: Option[Bytes],
+    value: Option[Bytes],
+    headers: List[(String, Option[Bytes])],
+) -> u64 noalloc {
+    let mut len = 1u64 + zigzag64_len(ts_delta) + zigzag32_len(off_delta)
+    match key {
+        None => {
+            len += 1
+        },
+        Some(k) => {
+            let kl = list.len(k)
+            len += zigzag32_len(int.truncate::[u64, i32](kl)) + kl
+        },
+    }
+    match value {
+        None => {
+            len += 1
+        },
+        Some(v) => {
+            let vl = list.len(v)
+            len += zigzag32_len(int.truncate::[u64, i32](vl)) + vl
+        },
+    }
+    let hcount = list.len(headers)
+    len += zigzag32_len(int.truncate::[u64, i32](hcount))
+    for j in 0u64 .. hcount {
+        let (hk, hv) = headers[j]
+        let hkl = string.byte_len(hk)
+        len += zigzag32_len(int.truncate::[u64, i32](hkl)) + hkl
+        match hv {
+            None => {
+                len += 1
+            },
+            Some(hvb) => {
+                let hvl = list.len(hvb)
+                len += zigzag32_len(int.truncate::[u64, i32](hvl)) + hvl
+            },
+        }
+    }
+    len
+}
+
+fn write_batch_record(
+    mut dst: Bytes,
+    ts_delta: i64,
+    off_delta: i32,
+    key: Option[Bytes],
+    value: Option[Bytes],
+    headers: List[(String, Option[Bytes])],
+) {
+    let body_len = record_body_len(ts_delta, off_delta, key, value, headers)
+    put_zigzag32(mut dst, int.truncate::[u64, i32](body_len))
+    list.push(mut dst, 0u8)
+    put_zigzag64(mut dst, ts_delta)
+    put_zigzag32(mut dst, off_delta)
+    match key {
+        None => list.push(mut dst, 1u8),
+        Some(k) => {
+            put_zigzag32(mut dst, int.truncate::[u64, i32](list.len(k)))
+            list.append(mut dst, k)
+        },
+    }
+    match value {
+        None => list.push(mut dst, 1u8),
+        Some(v) => {
+            put_zigzag32(mut dst, int.truncate::[u64, i32](list.len(v)))
+            list.append(mut dst, v)
+        },
+    }
+    let hcount = list.len(headers)
+    if hcount == 0 {
+        list.push(mut dst, 0u8)
+        return
+    }
+    put_zigzag32(mut dst, int.truncate::[u64, i32](hcount))
+    for j in 0u64 .. hcount {
+        let (hk, hv) = headers[j]
+        let hkb = string.as_bytes(hk)
+        put_zigzag32(mut dst, int.truncate::[u64, i32](list.len(hkb)))
+        list.append(mut dst, hkb)
+        match hv {
+            None => list.push(mut dst, 1u8),
+            Some(hvb) => {
+                put_zigzag32(mut dst, int.truncate::[u64, i32](list.len(hvb)))
+                list.append(mut dst, hvb)
+            },
+        }
+    }
+}
+
 pub fn encode_record_batch(
     base_offset: i64,
     compression: Compression,
@@ -528,72 +691,75 @@ pub fn encode_record_batch(
     mut out: Bytes,
 ) -> Result[(), WireError] {
     let rec_count = list.len(records)
-    let mut raw_records: Bytes = list.new()
+    let mut raw_len = 0u64
     let mut max_ts = base_timestamp
     let mut last_offset_delta: i32 = 0
     for i in 0u64 .. rec_count {
-        let mut rec_body: Bytes = list.new()
-        put_i8(mut rec_body, 0i8)
-        put_zigzag64(mut rec_body, records[i].timestamp_delta)
-        put_zigzag32(mut rec_body, records[i].offset_delta)
-        let rec_ts = int.wrapping_add(base_timestamp, records[i].timestamp_delta)
+        let r = records[i]
+        let rec_ts = int.wrapping_add(base_timestamp, r.timestamp_delta)
         if i == 0 || rec_ts > max_ts {
             max_ts = rec_ts
         }
-        last_offset_delta = records[i].offset_delta
-        match records[i].key {
-            None => put_zigzag32(mut rec_body, -1i32),
-            Some(k) => {
-                put_zigzag32(mut rec_body, int.truncate::[u64, i32](list.len(k)))
-                list.append(mut rec_body, k)
-            },
-        }
-        match records[i].value {
-            None => put_zigzag32(mut rec_body, -1i32),
-            Some(v) => {
-                put_zigzag32(mut rec_body, int.truncate::[u64, i32](list.len(v)))
-                list.append(mut rec_body, v)
-            },
-        }
-        let hcount = list.len(records[i].headers)
-        put_zigzag32(mut rec_body, int.truncate::[u64, i32](hcount))
-        for j in 0u64 .. hcount {
-            let (hk, hv) = records[i].headers[j]
-            let hkb = string.as_bytes(hk)
-            put_zigzag32(mut rec_body, int.truncate::[u64, i32](list.len(hkb)))
-            list.append(mut rec_body, hkb)
-            match hv {
-                None => put_zigzag32(mut rec_body, -1i32),
-                Some(hvb) => {
-                    put_zigzag32(mut rec_body, int.truncate::[u64, i32](list.len(hvb)))
-                    list.append(mut rec_body, hvb)
-                },
-            }
-        }
-        put_zigzag32(mut raw_records, int.truncate::[u64, i32](list.len(rec_body)))
-        list.append(mut raw_records, rec_body)
+        last_offset_delta = r.offset_delta
+        let blen = record_body_len(r.timestamp_delta, r.offset_delta, r.key, r.value, r.headers)
+        raw_len += zigzag32_len(int.truncate::[u64, i32](blen)) + blen
     }
-    let mut payload: Bytes = list.new()
-    compress_payload(compression, view raw_records, mut payload)?
-    let mut body: Bytes = list.with_capacity(40 + list.len(payload))
-    let attrs: i16 = int.widen(compression_code(compression))
-    put_i16(mut body, attrs)
-    put_i32(mut body, last_offset_delta)
-    put_i64(mut body, base_timestamp)
-    put_i64(mut body, max_ts)
-    put_i64(mut body, producer_id)
-    put_i16(mut body, producer_epoch)
-    put_i32(mut body, base_sequence)
-    put_i32(mut body, int.truncate::[u64, i32](rec_count))
-    list.append(mut body, payload)
-    let crc = crc32c.update(0u32, body)
-    let batch_len: i32 = int.truncate::[u64, i32](9 + list.len(body))
+    let batch_start = list.len(out)
+    let reserve_extra = if let None = compression {
+        61 + raw_len
+    } else {
+        61 + raw_len / 2 + 64
+    }
+    list.reserve(mut out, reserve_extra)
     put_i64(mut out, base_offset)
-    put_i32(mut out, batch_len)
+    put_i32(mut out, 0i32)
     put_i32(mut out, -1i32)
     put_i8(mut out, 2i8)
-    put_u32(mut out, crc)
-    list.append(mut out, body)
+    put_u32(mut out, 0u32)
+    let attrs: i16 = int.widen(compression_code(compression))
+    put_i16(mut out, attrs)
+    put_i32(mut out, last_offset_delta)
+    put_i64(mut out, base_timestamp)
+    put_i64(mut out, max_ts)
+    put_i64(mut out, producer_id)
+    put_i16(mut out, producer_epoch)
+    put_i32(mut out, base_sequence)
+    put_i32(mut out, int.truncate::[u64, i32](rec_count))
+    if let None = compression {
+        for i in 0u64 .. rec_count {
+            let r = records[i]
+            write_batch_record(
+                mut out,
+                r.timestamp_delta,
+                r.offset_delta,
+                r.key,
+                r.value,
+                r.headers,
+            )
+        }
+    } else {
+        let mut raw_records: Bytes = list.with_capacity(raw_len)
+        for i in 0u64 .. rec_count {
+            let r = records[i]
+            write_batch_record(
+                mut raw_records,
+                r.timestamp_delta,
+                r.offset_delta,
+                r.key,
+                r.value,
+                r.headers,
+            )
+        }
+        if let Error(e) = compress_payload(compression, view raw_records, mut out) {
+            list.truncate(mut out, batch_start)
+            return Error(e)
+        }
+    }
+    let batch_end = list.len(out)
+    let crc = crc32c.update(0u32, list.slice(out, batch_start + 21, batch_end))
+    let batch_len: u32 = int.truncate::[u64, u32](batch_end - batch_start - 12)
+    list.set_word_be(mut out, batch_start + 8, batch_len)
+    list.set_word_be(mut out, batch_start + 17, crc)
     Ok(())
 }
 
@@ -659,7 +825,11 @@ fn decode_record_list(
         if hc > list.len(rec_slice) - rpos {
             return Error(Truncated)
         }
-        let mut headers: List[(String, Option[Bytes])] = list.with_capacity(hc)
+        let mut headers: List[(String, Option[Bytes])] = if hc == 0 {
+            list.new()
+        } else {
+            list.with_capacity(hc)
+        }
         for _ in 0u64 .. hc {
             let hk_len = read_zigzag32(rec_slice, mut rpos)?
             if hk_len < 0 {
@@ -671,9 +841,6 @@ fn decode_record_list(
             }
             let hk_slice = list.slice(rec_slice, rpos, rpos + hkl)
             rpos += hkl
-            if let Error(_) = std.utf8.validate(hk_slice) {
-                return Error(BadUtf8)
-            }
             let Ok(hk) = string.from_utf8(clone(hk_slice)) else {
                 return Error(BadUtf8)
             }
@@ -715,6 +882,8 @@ pub fn decode_record_batches(
     let total = list.len(data)
     let mut pos = 0u64
     let mut out: List[RecordBatch] = list.new()
+    let mut raw_records: Bytes = list.new()
+    let mut zstd_dec: Option[std.zstd.Decoder] = None
     while pos < total {
         let rem = total - pos
         if rem < 12 {
@@ -744,7 +913,7 @@ pub fn decode_record_batches(
         }
         let expected_crc = read_u32(data, mut pos)?
         let crc_slice = list.slice(data, batch_start + 21, batch_end)
-        let actual_crc = crc32c.update(0u32, clone(crc_slice))
+        let actual_crc = crc32c.update(0u32, crc_slice)
         if actual_crc != expected_crc {
             return Error(BadCrc)
         }
@@ -764,12 +933,26 @@ pub fn decode_record_batches(
         let is_control = (attrs & 0x20i16) != 0
         let payload = list.slice(data, pos, batch_end)
         pos = batch_end
-        let mut raw_records: Bytes = list.new()
-        decompress_payload(comp, payload, max_output, mut raw_records)?
+        let expected_recs: u64 = int.widen(int.truncate::[i32, u32](rec_count))
         let records = if is_control {
+            if let None = comp {
+                if list.len(payload) > max_output {
+                    return Error(OutputLimit)
+                }
+            } else {
+                list.clear(mut raw_records)
+                decompress_payload_with(comp, payload, max_output, mut raw_records, mut zstd_dec)?
+            }
             list.new()
+        } else if let None = comp {
+            if list.len(payload) > max_output {
+                return Error(OutputLimit)
+            }
+            decode_record_list(payload, expected_recs)?
         } else {
-            decode_record_list(view raw_records, int.widen(int.truncate::[i32, u32](rec_count)))?
+            list.clear(mut raw_records)
+            decompress_payload_with(comp, payload, max_output, mut raw_records, mut zstd_dec)?
+            decode_record_list(view raw_records, expected_recs)?
         }
         list.push(
             mut out,
