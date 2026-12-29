@@ -79,19 +79,13 @@ fn write_zigzag64(mut out: Bytes, v: i64) {
     write_uvarint64(mut out, zz)
 }
 
-fn read_zigzag32(data: View[Bytes], mut pos: u64) -> Result[i32, AvroError] noalloc {
+fn read_zigzag32_slow(
+    data: View[Bytes],
+    mut pos: u64,
+    first: u32,
+) -> Result[i32, AvroError] noalloc {
     let end = list.len(data)
-    if pos >= end {
-        return Error(Truncated)
-    }
-    let b0 = data[pos]
-    pos += 1
-    if (b0 & 0x80u8) == 0 {
-        let acc: u32 = int.widen(b0)
-        let signed_u: u32 = (acc >> 1) ^ int.wrapping_sub(0u32, acc & 1)
-        return Ok(int.truncate(signed_u))
-    }
-    let mut acc: u32 = int.widen(b0 & 0x7fu8)
+    let mut acc: u32 = first
     let mut shift = 7u32
     loop {
         if pos >= end {
@@ -111,19 +105,27 @@ fn read_zigzag32(data: View[Bytes], mut pos: u64) -> Result[i32, AvroError] noal
     }
 }
 
-fn read_zigzag64(data: View[Bytes], mut pos: u64) -> Result[i64, AvroError] noalloc {
-    let end = list.len(data)
-    if pos >= end {
+fn read_zigzag32(data: View[Bytes], mut pos: u64) -> Result[i32, AvroError] noalloc {
+    if pos >= list.len(data) {
         return Error(Truncated)
     }
     let b0 = data[pos]
     pos += 1
     if (b0 & 0x80u8) == 0 {
-        let acc: u64 = int.widen(b0)
-        let signed_u: u64 = (acc >> 1) ^ int.wrapping_sub(0u64, acc & 1)
+        let acc: u32 = int.widen(b0)
+        let signed_u: u32 = (acc >> 1) ^ int.wrapping_sub(0u32, acc & 1)
         return Ok(int.truncate(signed_u))
     }
-    let mut acc: u64 = int.widen(b0 & 0x7fu8)
+    read_zigzag32_slow(data, mut pos, int.widen(b0 & 0x7fu8))
+}
+
+fn read_zigzag64_slow(
+    data: View[Bytes],
+    mut pos: u64,
+    first: u64,
+) -> Result[i64, AvroError] noalloc {
+    let end = list.len(data)
+    let mut acc: u64 = first
     let mut shift = 7u64
     loop {
         if pos >= end {
@@ -141,6 +143,20 @@ fn read_zigzag64(data: View[Bytes], mut pos: u64) -> Result[i64, AvroError] noal
         }
         shift += 7
     }
+}
+
+fn read_zigzag64(data: View[Bytes], mut pos: u64) -> Result[i64, AvroError] noalloc {
+    if pos >= list.len(data) {
+        return Error(Truncated)
+    }
+    let b0 = data[pos]
+    pos += 1
+    if (b0 & 0x80u8) == 0 {
+        let acc: u64 = int.widen(b0)
+        let signed_u: u64 = (acc >> 1) ^ int.wrapping_sub(0u64, acc & 1)
+        return Ok(int.truncate(signed_u))
+    }
+    read_zigzag64_slow(data, mut pos, int.widen(b0 & 0x7fu8))
 }
 
 fn encode_value(
@@ -648,6 +664,58 @@ fn select_reader_branch(
     promo
 }
 
+fn decode_record_evolved(
+    w_root: Schema,
+    r_root: Schema,
+    wfields: List[Field],
+    rfields: List[Field],
+    data: View[Bytes],
+    mut pos: u64,
+    depth: u64,
+) -> Result[Value, AvroError] {
+    let wcount = list.len(wfields)
+    let rcount = list.len(rfields)
+    let mut slots: List[Option[Value]] = list.with_capacity(rcount)
+    for _ in 0u64 .. rcount {
+        list.push(mut slots, None)
+    }
+    for wi in 0u64 .. wcount {
+        let mut matched: Option[u64] = None
+        for ri in 0u64 .. rcount {
+            if name_matches(wfields[wi].name, rfields[ri].name, rfields[ri].aliases) {
+                matched = Some(ri)
+                break
+            }
+        }
+        match matched {
+            Some(ri) => {
+                let val = decode_value(
+                    w_root,
+                    r_root,
+                    wfields[wi].schema,
+                    rfields[ri].schema,
+                    data,
+                    mut pos,
+                    depth + 1,
+                )?
+                slots[ri] = Some(take val)
+            },
+            None => skip_avro(w_root, wfields[wi].schema, data, mut pos, depth + 1)?,
+        }
+    }
+    let mut out: List[Value] = list.with_capacity(rcount)
+    for ri in 0u64 .. rcount {
+        match list.set(mut slots, ri, None) {
+            Some(take v) => list.push(mut out, take v),
+            None => match rfields[ri].default {
+                Some(d) => list.push(mut out, clone(d)),
+                None => return Error(Incompatible("missing required reader field")),
+            },
+        }
+    }
+    Ok(VRecord(take out))
+}
+
 fn decode_value(
     w_root: Schema,
     r_root: Schema,
@@ -678,6 +746,21 @@ fn decode_value(
             return Error(BadUnionIndex(int.truncate(raw_idx)))
         }
         let wi: u64 = int.truncate(raw_idx)
+        if let Union(r_branches) = r {
+            if wi < list.len(r_branches)
+                && branch_match_score(w_root, r_root, w_branches[wi], r_branches[wi]) == 2 {
+                let inner = decode_value(
+                    w_root,
+                    r_root,
+                    w_branches[wi],
+                    r_branches[wi],
+                    data,
+                    mut pos,
+                    depth + 2,
+                )?
+                return Ok(VUnion(int.truncate(wi), box.new(take inner)))
+            }
+        }
         return decode_value(w_root, r_root, w_branches[wi], r, data, mut pos, depth + 1)
     }
     if let Union(r_branches) = r {
@@ -889,7 +972,7 @@ fn decode_value(
             Error(Incompatible("expected Map reader"))
         },
         Record(wn, _, wfields) => if let Record(rn, raliases, rfields) = r {
-            if !name_matches(wn, rn, raliases) {
+            if wn != rn && !name_matches(wn, rn, raliases) {
                 return Error(Incompatible("record name mismatch"))
             }
             let wcount = list.len(wfields)
@@ -903,59 +986,21 @@ fn decode_value(
                     }
                 }
             }
-            if aligned {
-                let mut out: List[Value] = list.with_capacity(rcount)
-                for i in 0u64 .. rcount {
-                    let val = decode_value(
-                        w_root,
-                        r_root,
-                        wfields[i].schema,
-                        rfields[i].schema,
-                        data,
-                        mut pos,
-                        depth + 1,
-                    )?
-                    list.push(mut out, take val)
-                }
-                return Ok(VRecord(take out))
-            }
-            let mut slots: List[Option[Value]] = list.with_capacity(rcount)
-            for _ in 0u64 .. rcount {
-                list.push(mut slots, None)
-            }
-            for wi in 0u64 .. wcount {
-                let mut matched: Option[u64] = None
-                for ri in 0u64 .. rcount {
-                    if name_matches(wfields[wi].name, rfields[ri].name, rfields[ri].aliases) {
-                        matched = Some(ri)
-                        break
-                    }
-                }
-                match matched {
-                    Some(ri) => {
-                        let val = decode_value(
-                            w_root,
-                            r_root,
-                            wfields[wi].schema,
-                            rfields[ri].schema,
-                            data,
-                            mut pos,
-                            depth + 1,
-                        )?
-                        slots[ri] = Some(take val)
-                    },
-                    None => skip_avro(w_root, wfields[wi].schema, data, mut pos, depth + 1)?,
-                }
+            if !aligned {
+                return decode_record_evolved(w_root, r_root, wfields, rfields, data, mut pos, depth)
             }
             let mut out: List[Value] = list.with_capacity(rcount)
-            for ri in 0u64 .. rcount {
-                match list.set(mut slots, ri, None) {
-                    Some(take v) => list.push(mut out, take v),
-                    None => match rfields[ri].default {
-                        Some(d) => list.push(mut out, clone(d)),
-                        None => return Error(Incompatible("missing required reader field")),
-                    },
-                }
+            for i in 0u64 .. rcount {
+                let val = decode_value(
+                    w_root,
+                    r_root,
+                    wfields[i].schema,
+                    rfields[i].schema,
+                    data,
+                    mut pos,
+                    depth + 1,
+                )?
+                list.push(mut out, take val)
             }
             Ok(VRecord(take out))
         } else {
