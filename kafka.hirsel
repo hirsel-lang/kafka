@@ -1380,58 +1380,56 @@ pub fn fetch(
                     return Ok(list.new())
                 }
                 let max_out = order.max(int.widen(max_bytes) * 8, wire.MAX_FRAME_SIZE)
-                let mut batches = match wire.decode_record_batches_with(
-                    list.slice(c.rx_buf, pr.records_lo, pr.records_hi),
-                    max_out,
-                    true,
-                    mut c.scratch_raw,
-                    mut c.zstd_dec,
-                ) {
-                    Ok(take bs) => take bs,
-                    Error(e) => return Error(map_wire_error(e)),
-                }
-                let mut total_recs = 0u64
-                for bi in 0u64 .. list.len(batches) {
-                    if !batches[bi].is_control {
-                        total_recs += list.len(batches[bi].records)
+                let rec_slice = list.slice(c.rx_buf, pr.records_lo, pr.records_hi)
+                let mut bpos = 0u64
+                let mut has_batch = false
+                let mut out: List[FetchRecord] = list.new()
+                loop {
+                    let next_hdr = match wire.decode_next_batch_header(
+                        rec_slice,
+                        mut bpos,
+                        max_out,
+                        has_batch,
+                        mut c.scratch_raw,
+                        mut c.zstd_dec,
+                    ) {
+                        Ok(h) => h,
+                        Error(e) => return Error(map_wire_error(e)),
                     }
-                }
-                let mut out: List[FetchRecord] = list.with_capacity(total_recs)
-                for bi in 0u64 .. list.len(batches) {
-                    if batches[bi].is_control {
+                    let Some(hdr) = next_hdr else {
+                        break
+                    }
+                    has_batch = true
+                    if hdr.is_control {
                         continue
                     }
-                    let base_off = batches[bi].base_offset
-                    let base_ts = batches[bi].base_timestamp
-                    let rcount = list.len(batches[bi].records)
-                    for ri in 0u64 .. rcount {
-                        let abs_off = int.wrapping_add(
-                            base_off,
-                            int.widen(batches[bi].records[ri].offset_delta),
-                        )
-                        if abs_off < offset {
-                            continue
-                        }
-                        let abs_ts = int.wrapping_add(
-                            base_ts,
-                            batches[bi].records[ri].timestamp_delta,
-                        )
+                    let raw_view = if hdr.uses_scratch {
+                        view c.scratch_raw
+                    } else {
+                        list.slice(rec_slice, hdr.raw_lo, hdr.raw_hi)
+                    }
+                    if hdr.record_count > wire.MAX_RECORDS_PER_BATCH
+                        || hdr.record_count > list.len(raw_view) {
+                        return Error(Wire(wire.Truncated))
+                    }
+                    list.reserve(mut out, hdr.record_count)
+                    let mut rpos = 0u64
+                    for _ in 0u64 .. hdr.record_count {
                         let wire.BatchRecord(
+                            offset_delta: od,
+                            timestamp_delta: td,
                             key: take rec_key,
                             value: take rec_val,
                             headers: take rec_hdrs,
-                            ..,
-                        ) = list.set(
-                            mut batches[bi].records,
-                            ri,
-                            wire.BatchRecord(
-                                offset_delta: 0i32,
-                                timestamp_delta: 0i64,
-                                key: None,
-                                value: None,
-                                headers: list.new(),
-                            ),
-                        )
+                        ) = match wire.decode_batch_record(raw_view, mut rpos) {
+                            Ok(take r) => take r,
+                            Error(e) => return Error(map_wire_error(e)),
+                        }
+                        let abs_off = int.wrapping_add(hdr.base_offset, int.widen(od))
+                        if abs_off < offset {
+                            continue
+                        }
+                        let abs_ts = int.wrapping_add(hdr.base_timestamp, td)
                         list.push(
                             mut out,
                             FetchRecord(
