@@ -1,0 +1,1649 @@
+pub const MAX_FRAME_SIZE: u64 = 16777216
+
+pub const MAX_RECORDS_PER_BATCH: u64 = 1048576
+
+pub const API_PRODUCE: i16 = 0
+
+pub const API_FETCH: i16 = 1
+
+pub const API_LIST_OFFSETS: i16 = 2
+
+pub const API_METADATA: i16 = 3
+
+pub const API_OFFSET_COMMIT: i16 = 8
+
+pub const API_OFFSET_FETCH: i16 = 9
+
+pub const API_FIND_COORDINATOR: i16 = 10
+
+pub const API_SASL_HANDSHAKE: i16 = 17
+
+pub const API_API_VERSIONS: i16 = 18
+
+pub const API_INIT_PRODUCER_ID: i16 = 22
+
+pub const API_SASL_AUTHENTICATE: i16 = 36
+
+pub const ERR_NONE: i16 = 0
+
+pub const ERR_UNKNOWN_TOPIC_OR_PARTITION: i16 = 3
+
+pub const ERR_NOT_LEADER_OR_FOLLOWER: i16 = 6
+
+pub const ERR_MESSAGE_TOO_LARGE: i16 = 10
+
+pub const ERR_COORDINATOR_NOT_AVAILABLE: i16 = 15
+
+pub const ERR_NOT_COORDINATOR: i16 = 16
+
+pub const ERR_UNSUPPORTED_VERSION: i16 = 35
+
+pub const ERR_OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45
+
+pub const ERR_DUPLICATE_SEQUENCE_NUMBER: i16 = 46
+
+pub const ERR_SASL_AUTHENTICATION_FAILED: i16 = 58
+
+pub const ERR_UNKNOWN_PRODUCER_ID: i16 = 59
+
+pub fn put_i8(mut out: Bytes, v: i8) {
+    list.push(mut out, int.truncate::[i8, u8](v))
+}
+
+pub fn put_i16(mut out: Bytes, v: i16) {
+    list.put_word_be(mut out, int.truncate::[i16, u16](v))
+}
+
+pub fn put_i32(mut out: Bytes, v: i32) {
+    list.put_word_be(mut out, int.truncate::[i32, u32](v))
+}
+
+pub fn put_i64(mut out: Bytes, v: i64) {
+    list.put_word_be(mut out, int.truncate::[i64, u64](v))
+}
+
+pub fn put_u32(mut out: Bytes, v: u32) {
+    list.put_word_be(mut out, v)
+}
+
+pub fn put_uvarint(mut out: Bytes, v: u64) {
+    let mut rem = v
+    while rem >= 0x80u64 {
+        list.push(mut out, int.truncate::[u64, u8]((rem & 0x7fu64) | 0x80u64))
+        rem = rem >> 7
+    }
+    list.push(mut out, int.truncate::[u64, u8](rem))
+}
+
+pub fn put_zigzag32(mut out: Bytes, v: i32) {
+    let encoded: u32 = int.truncate::[i32, u32]((v << 1) ^ (v >> 31))
+    put_uvarint(mut out, int.widen(encoded))
+}
+
+pub fn put_zigzag64(mut out: Bytes, v: i64) {
+    let encoded: u64 = int.truncate::[i64, u64]((v << 1) ^ (v >> 63))
+    put_uvarint(mut out, encoded)
+}
+
+pub fn read_u8(data: View[Bytes], mut pos: u64) -> Result[u8, WireError] noalloc {
+    if pos >= list.len(data) {
+        return Error(Truncated)
+    }
+    let v = data[pos]
+    pos += 1
+    Ok(v)
+}
+
+pub fn read_i8(data: View[Bytes], mut pos: u64) -> Result[i8, WireError] noalloc {
+    let v = read_u8(data, mut pos)?
+    Ok(int.truncate::[u8, i8](v))
+}
+
+pub fn read_bool(data: View[Bytes], mut pos: u64) -> Result[bool, WireError] noalloc {
+    let v = read_u8(data, mut pos)?
+    Ok(v != 0)
+}
+
+pub fn read_i16(data: View[Bytes], mut pos: u64) -> Result[i16, WireError] noalloc {
+    if list.len(data) - pos < 2 {
+        return Error(Truncated)
+    }
+    let u: u16 = list.word_be(data, pos)
+    pos += 2
+    Ok(int.truncate::[u16, i16](u))
+}
+
+pub fn read_u32(data: View[Bytes], mut pos: u64) -> Result[u32, WireError] noalloc {
+    if list.len(data) - pos < 4 {
+        return Error(Truncated)
+    }
+    let u: u32 = list.word_be(data, pos)
+    pos += 4
+    Ok(u)
+}
+
+pub fn read_i32(data: View[Bytes], mut pos: u64) -> Result[i32, WireError] noalloc {
+    let u = read_u32(data, mut pos)?
+    Ok(int.truncate::[u32, i32](u))
+}
+
+pub fn read_i64(data: View[Bytes], mut pos: u64) -> Result[i64, WireError] noalloc {
+    if list.len(data) - pos < 8 {
+        return Error(Truncated)
+    }
+    let u: u64 = list.word_be(data, pos)
+    pos += 8
+    Ok(int.truncate::[u64, i64](u))
+}
+
+pub fn read_uvarint32(data: View[Bytes], mut pos: u64) -> Result[u32, WireError] noalloc {
+    let n = list.len(data)
+    let mut acc: u32 = 0
+    let mut shift: u32 = 0
+    let mut count: u32 = 0
+    while count < 5 {
+        if pos >= n {
+            return Error(Truncated)
+        }
+        let b = data[pos]
+        pos += 1
+        if count == 4 && (b & 0xf0u8) != 0 {
+            return Error(BadVarint)
+        }
+        acc |= int.widen::[u8, u32](b & 0x7fu8) << shift
+        if (b & 0x80u8) == 0 {
+            return Ok(acc)
+        }
+        shift += 7
+        count += 1
+    }
+    Error(BadVarint)
+}
+
+pub fn read_uvarint64(data: View[Bytes], mut pos: u64) -> Result[u64, WireError] noalloc {
+    let n = list.len(data)
+    let mut acc: u64 = 0
+    let mut shift: u64 = 0
+    let mut count: u32 = 0
+    while count < 10 {
+        if pos >= n {
+            return Error(Truncated)
+        }
+        let b = data[pos]
+        pos += 1
+        if count == 9 && (b & 0xfeu8) != 0 {
+            return Error(BadVarint)
+        }
+        acc |= int.widen::[u8, u64](b & 0x7fu8) << shift
+        if (b & 0x80u8) == 0 {
+            return Ok(acc)
+        }
+        shift += 7
+        count += 1
+    }
+    Error(BadVarint)
+}
+
+pub fn read_zigzag32(data: View[Bytes], mut pos: u64) -> Result[i32, WireError] noalloc {
+    let u = read_uvarint32(data, mut pos)?
+    let half: i32 = int.truncate::[u32, i32](u >> 1)
+    let sign: i32 = 0i32 - int.truncate::[u32, i32](u & 1u32)
+    Ok(half ^ sign)
+}
+
+pub fn read_zigzag64(data: View[Bytes], mut pos: u64) -> Result[i64, WireError] noalloc {
+    let u = read_uvarint64(data, mut pos)?
+    let half: i64 = int.truncate::[u64, i64](u >> 1)
+    let sign: i64 = 0i64 - int.truncate::[u64, i64](u & 1u64)
+    Ok(half ^ sign)
+}
+
+pub fn put_string(mut out: Bytes, s: String) {
+    let b = string.as_bytes(s)
+    put_i16(mut out, int.truncate::[u64, i16](list.len(b)))
+    list.append(mut out, b)
+}
+
+pub fn put_nullable_string(mut out: Bytes, s: Option[String]) {
+    match s {
+        None => put_i16(mut out, -1i16),
+        Some(v) => put_string(mut out, v),
+    }
+}
+
+pub fn put_compact_string(mut out: Bytes, s: String) {
+    let b = string.as_bytes(s)
+    put_uvarint(mut out, list.len(b) + 1)
+    list.append(mut out, b)
+}
+
+pub fn put_compact_nullable_string(mut out: Bytes, s: Option[String]) {
+    match s {
+        None => put_uvarint(mut out, 0),
+        Some(v) => put_compact_string(mut out, v),
+    }
+}
+
+pub fn put_bytes(mut out: Bytes, b: View[Bytes]) {
+    put_i32(mut out, int.truncate::[u64, i32](list.len(b)))
+    list.append(mut out, b)
+}
+
+pub fn put_nullable_bytes(mut out: Bytes, b: Option[View[Bytes]]) {
+    match b {
+        None => put_i32(mut out, -1i32),
+        Some(v) => put_bytes(mut out, v),
+    }
+}
+
+pub fn put_compact_bytes(mut out: Bytes, b: View[Bytes]) {
+    put_uvarint(mut out, list.len(b) + 1)
+    list.append(mut out, b)
+}
+
+pub fn put_compact_nullable_bytes(mut out: Bytes, b: Option[View[Bytes]]) {
+    match b {
+        None => put_uvarint(mut out, 0),
+        Some(v) => put_compact_bytes(mut out, v),
+    }
+}
+
+pub fn put_empty_tags(mut out: Bytes) {
+    list.push(mut out, 0u8)
+}
+
+pub fn skip_tags(data: View[Bytes], mut pos: u64) -> Result[(), WireError] noalloc {
+    let count = read_uvarint32(data, mut pos)?
+    for _ in 0u32 .. count {
+        let _ = read_uvarint32(data, mut pos)?
+        let sz: u64 = int.widen(read_uvarint32(data, mut pos)?)
+        if sz > list.len(data) - pos {
+            return Error(Truncated)
+        }
+        pos += sz
+    }
+    Ok(())
+}
+
+pub fn read_string(data: View[Bytes], mut pos: u64) -> Result[String, WireError] {
+    let len = read_i16(data, mut pos)?
+    if len < 0 {
+        return Error(BadFrame)
+    }
+    let ulen: u64 = int.widen(int.truncate::[i16, u16](len))
+    if ulen > list.len(data) - pos {
+        return Error(Truncated)
+    }
+    let slice = list.slice(data, pos, pos + ulen)
+    pos += ulen
+    if let Error(_) = std.utf8.validate(slice) {
+        return Error(BadUtf8)
+    }
+    let Ok(s) = string.from_utf8(clone(slice)) else {
+        return Error(BadUtf8)
+    }
+    Ok(take s)
+}
+
+pub fn read_nullable_string(data: View[Bytes], mut pos: u64) -> Result[Option[String], WireError] {
+    let len = read_i16(data, mut pos)?
+    if len == -1 {
+        return Ok(None)
+    }
+    if len < -1 {
+        return Error(BadFrame)
+    }
+    let ulen: u64 = int.widen(int.truncate::[i16, u16](len))
+    if ulen > list.len(data) - pos {
+        return Error(Truncated)
+    }
+    let slice = list.slice(data, pos, pos + ulen)
+    pos += ulen
+    if let Error(_) = std.utf8.validate(slice) {
+        return Error(BadUtf8)
+    }
+    let Ok(s) = string.from_utf8(clone(slice)) else {
+        return Error(BadUtf8)
+    }
+    Ok(Some(take s))
+}
+
+pub fn read_compact_string(data: View[Bytes], mut pos: u64) -> Result[String, WireError] {
+    let raw = read_uvarint32(data, mut pos)?
+    if raw == 0 {
+        return Error(BadFrame)
+    }
+    let ulen: u64 = int.widen(raw - 1)
+    if ulen > list.len(data) - pos {
+        return Error(Truncated)
+    }
+    let slice = list.slice(data, pos, pos + ulen)
+    pos += ulen
+    if let Error(_) = std.utf8.validate(slice) {
+        return Error(BadUtf8)
+    }
+    let Ok(s) = string.from_utf8(clone(slice)) else {
+        return Error(BadUtf8)
+    }
+    Ok(take s)
+}
+
+pub fn read_compact_nullable_string(
+    data: View[Bytes],
+    mut pos: u64,
+) -> Result[Option[String], WireError] {
+    let raw = read_uvarint32(data, mut pos)?
+    if raw == 0 {
+        return Ok(None)
+    }
+    let ulen: u64 = int.widen(raw - 1)
+    if ulen > list.len(data) - pos {
+        return Error(Truncated)
+    }
+    let slice = list.slice(data, pos, pos + ulen)
+    pos += ulen
+    if let Error(_) = std.utf8.validate(slice) {
+        return Error(BadUtf8)
+    }
+    let Ok(s) = string.from_utf8(clone(slice)) else {
+        return Error(BadUtf8)
+    }
+    Ok(Some(take s))
+}
+
+pub fn read_bytes(data: View[Bytes], mut pos: u64) -> Result[Bytes, WireError] {
+    let len = read_i32(data, mut pos)?
+    if len < 0 {
+        return Error(BadFrame)
+    }
+    let ulen: u64 = int.widen(int.truncate::[i32, u32](len))
+    if ulen > list.len(data) - pos {
+        return Error(Truncated)
+    }
+    let out = clone(list.slice(data, pos, pos + ulen))
+    pos += ulen
+    Ok(take out)
+}
+
+pub fn read_nullable_bytes(data: View[Bytes], mut pos: u64) -> Result[Option[Bytes], WireError] {
+    let len = read_i32(data, mut pos)?
+    if len == -1 {
+        return Ok(None)
+    }
+    if len < -1 {
+        return Error(BadFrame)
+    }
+    let ulen: u64 = int.widen(int.truncate::[i32, u32](len))
+    if ulen > list.len(data) - pos {
+        return Error(Truncated)
+    }
+    let out = clone(list.slice(data, pos, pos + ulen))
+    pos += ulen
+    Ok(Some(take out))
+}
+
+pub fn read_compact_bytes(data: View[Bytes], mut pos: u64) -> Result[Bytes, WireError] {
+    let raw = read_uvarint32(data, mut pos)?
+    if raw == 0 {
+        return Error(BadFrame)
+    }
+    let ulen: u64 = int.widen(raw - 1)
+    if ulen > list.len(data) - pos {
+        return Error(Truncated)
+    }
+    let out = clone(list.slice(data, pos, pos + ulen))
+    pos += ulen
+    Ok(take out)
+}
+
+pub fn read_compact_nullable_bytes(
+    data: View[Bytes],
+    mut pos: u64,
+) -> Result[Option[Bytes], WireError] {
+    let raw = read_uvarint32(data, mut pos)?
+    if raw == 0 {
+        return Ok(None)
+    }
+    let ulen: u64 = int.widen(raw - 1)
+    if ulen > list.len(data) - pos {
+        return Error(Truncated)
+    }
+    let out = clone(list.slice(data, pos, pos + ulen))
+    pos += ulen
+    Ok(Some(take out))
+}
+
+pub fn read_array_len(data: View[Bytes], mut pos: u64) -> Result[u64, WireError] noalloc {
+    let len = read_i32(data, mut pos)?
+    if len == -1 {
+        return Ok(0)
+    }
+    if len < -1 {
+        return Error(BadFrame)
+    }
+    let ulen: u64 = int.widen(int.truncate::[i32, u32](len))
+    if ulen > list.len(data) - pos {
+        return Error(Truncated)
+    }
+    Ok(ulen)
+}
+
+pub fn read_compact_array_len(data: View[Bytes], mut pos: u64) -> Result[u64, WireError] noalloc {
+    let raw = read_uvarint32(data, mut pos)?
+    if raw == 0 {
+        return Ok(0)
+    }
+    let ulen: u64 = int.widen(raw - 1)
+    if ulen > list.len(data) - pos {
+        return Error(Truncated)
+    }
+    Ok(ulen)
+}
+
+fn put_flex_string(mut out: Bytes, flex: bool, s: String) {
+    if flex {
+        put_compact_string(mut out, s)
+    } else {
+        put_string(mut out, s)
+    }
+}
+
+fn put_flex_nullable_string(mut out: Bytes, flex: bool, s: Option[String]) {
+    if flex {
+        put_compact_nullable_string(mut out, s)
+    } else {
+        put_nullable_string(mut out, s)
+    }
+}
+
+fn put_flex_array_len(mut out: Bytes, flex: bool, n: u64) {
+    if flex {
+        put_uvarint(mut out, n + 1)
+    } else {
+        put_i32(mut out, int.truncate::[u64, i32](n))
+    }
+}
+
+fn read_flex_string(data: View[Bytes], mut pos: u64, flex: bool) -> Result[String, WireError] {
+    if flex {
+        read_compact_string(data, mut pos)
+    } else {
+        read_string(data, mut pos)
+    }
+}
+
+fn read_flex_nullable_string(
+    data: View[Bytes],
+    mut pos: u64,
+    flex: bool,
+) -> Result[Option[String], WireError] {
+    if flex {
+        read_compact_nullable_string(data, mut pos)
+    } else {
+        read_nullable_string(data, mut pos)
+    }
+}
+
+fn read_flex_array_len(
+    data: View[Bytes],
+    mut pos: u64,
+    flex: bool,
+) -> Result[u64, WireError] noalloc {
+    if flex {
+        read_compact_array_len(data, mut pos)
+    } else {
+        read_array_len(data, mut pos)
+    }
+}
+
+pub type BatchRecord {
+    offset_delta: i32,
+    timestamp_delta: i64,
+    key: Option[Bytes],
+    value: Option[Bytes],
+    headers: List[(String, Option[Bytes])]
+}
+
+pub type RecordBatch {
+    base_offset: i64,
+    partition_leader_epoch: i32,
+    compression: Compression,
+    is_control: bool,
+    base_timestamp: i64,
+    max_timestamp: i64,
+    producer_id: i64,
+    producer_epoch: i16,
+    base_sequence: i32,
+    records: List[BatchRecord]
+}
+
+pub fn encode_record_batch(
+    base_offset: i64,
+    compression: Compression,
+    producer_id: i64,
+    producer_epoch: i16,
+    base_sequence: i32,
+    base_timestamp: i64,
+    records: View[List[BatchRecord]],
+    mut out: Bytes,
+) -> Result[(), WireError] {
+    let rec_count = list.len(records)
+    let mut raw_records: Bytes = list.new()
+    let mut max_ts = base_timestamp
+    let mut last_offset_delta: i32 = 0
+    for i in 0u64 .. rec_count {
+        let mut rec_body: Bytes = list.new()
+        put_i8(mut rec_body, 0i8)
+        put_zigzag64(mut rec_body, records[i].timestamp_delta)
+        put_zigzag32(mut rec_body, records[i].offset_delta)
+        let rec_ts = int.wrapping_add(base_timestamp, records[i].timestamp_delta)
+        if i == 0 || rec_ts > max_ts {
+            max_ts = rec_ts
+        }
+        last_offset_delta = records[i].offset_delta
+        match records[i].key {
+            None => put_zigzag32(mut rec_body, -1i32),
+            Some(k) => {
+                put_zigzag32(mut rec_body, int.truncate::[u64, i32](list.len(k)))
+                list.append(mut rec_body, k)
+            },
+        }
+        match records[i].value {
+            None => put_zigzag32(mut rec_body, -1i32),
+            Some(v) => {
+                put_zigzag32(mut rec_body, int.truncate::[u64, i32](list.len(v)))
+                list.append(mut rec_body, v)
+            },
+        }
+        let hcount = list.len(records[i].headers)
+        put_zigzag32(mut rec_body, int.truncate::[u64, i32](hcount))
+        for j in 0u64 .. hcount {
+            let (hk, hv) = records[i].headers[j]
+            let hkb = string.as_bytes(hk)
+            put_zigzag32(mut rec_body, int.truncate::[u64, i32](list.len(hkb)))
+            list.append(mut rec_body, hkb)
+            match hv {
+                None => put_zigzag32(mut rec_body, -1i32),
+                Some(hvb) => {
+                    put_zigzag32(mut rec_body, int.truncate::[u64, i32](list.len(hvb)))
+                    list.append(mut rec_body, hvb)
+                },
+            }
+        }
+        put_zigzag32(mut raw_records, int.truncate::[u64, i32](list.len(rec_body)))
+        list.append(mut raw_records, rec_body)
+    }
+    let mut payload: Bytes = list.new()
+    compress_payload(compression, view raw_records, mut payload)?
+    let mut body: Bytes = list.with_capacity(40 + list.len(payload))
+    let attrs: i16 = int.widen(compression_code(compression))
+    put_i16(mut body, attrs)
+    put_i32(mut body, last_offset_delta)
+    put_i64(mut body, base_timestamp)
+    put_i64(mut body, max_ts)
+    put_i64(mut body, producer_id)
+    put_i16(mut body, producer_epoch)
+    put_i32(mut body, base_sequence)
+    put_i32(mut body, int.truncate::[u64, i32](rec_count))
+    list.append(mut body, payload)
+    let crc = crc32c.update(0u32, body)
+    let batch_len: i32 = int.truncate::[u64, i32](9 + list.len(body))
+    put_i64(mut out, base_offset)
+    put_i32(mut out, batch_len)
+    put_i32(mut out, -1i32)
+    put_i8(mut out, 2i8)
+    put_u32(mut out, crc)
+    list.append(mut out, body)
+    Ok(())
+}
+
+fn decode_record_list(
+    raw: View[Bytes],
+    expected_count: u64,
+) -> Result[List[BatchRecord], WireError] {
+    let total = list.len(raw)
+    if expected_count > MAX_RECORDS_PER_BATCH || expected_count > total {
+        return Error(Truncated)
+    }
+    let mut pos = 0u64
+    let mut recs: List[BatchRecord] = list.with_capacity(expected_count)
+    for _ in 0u64 .. expected_count {
+        let rec_len = read_zigzag32(raw, mut pos)?
+        if rec_len < 0 {
+            return Error(BadFrame)
+        }
+        let ulen: u64 = int.widen(int.truncate::[i32, u32](rec_len))
+        if ulen > total - pos {
+            return Error(Truncated)
+        }
+        let rec_end = pos + ulen
+        let rec_slice = list.slice(raw, pos, rec_end)
+        pos = rec_end
+        let mut rpos = 0u64
+        let _attrs = read_i8(rec_slice, mut rpos)?
+        let ts_delta = read_zigzag64(rec_slice, mut rpos)?
+        let off_delta = read_zigzag32(rec_slice, mut rpos)?
+        let key_len = read_zigzag32(rec_slice, mut rpos)?
+        let key: Option[Bytes] = if key_len == -1 {
+            None
+        } else if key_len < -1 {
+            return Error(BadFrame)
+        } else {
+            let kl: u64 = int.widen(int.truncate::[i32, u32](key_len))
+            if kl > list.len(rec_slice) - rpos {
+                return Error(Truncated)
+            }
+            let k = clone(list.slice(rec_slice, rpos, rpos + kl))
+            rpos += kl
+            Some(take k)
+        }
+        let val_len = read_zigzag32(rec_slice, mut rpos)?
+        let value: Option[Bytes] = if val_len == -1 {
+            None
+        } else if val_len < -1 {
+            return Error(BadFrame)
+        } else {
+            let vl: u64 = int.widen(int.truncate::[i32, u32](val_len))
+            if vl > list.len(rec_slice) - rpos {
+                return Error(Truncated)
+            }
+            let v = clone(list.slice(rec_slice, rpos, rpos + vl))
+            rpos += vl
+            Some(take v)
+        }
+        let hcount = read_zigzag32(rec_slice, mut rpos)?
+        if hcount < 0 {
+            return Error(BadFrame)
+        }
+        let hc: u64 = int.widen(int.truncate::[i32, u32](hcount))
+        if hc > list.len(rec_slice) - rpos {
+            return Error(Truncated)
+        }
+        let mut headers: List[(String, Option[Bytes])] = list.with_capacity(hc)
+        for _ in 0u64 .. hc {
+            let hk_len = read_zigzag32(rec_slice, mut rpos)?
+            if hk_len < 0 {
+                return Error(BadFrame)
+            }
+            let hkl: u64 = int.widen(int.truncate::[i32, u32](hk_len))
+            if hkl > list.len(rec_slice) - rpos {
+                return Error(Truncated)
+            }
+            let hk_slice = list.slice(rec_slice, rpos, rpos + hkl)
+            rpos += hkl
+            if let Error(_) = std.utf8.validate(hk_slice) {
+                return Error(BadUtf8)
+            }
+            let Ok(hk) = string.from_utf8(clone(hk_slice)) else {
+                return Error(BadUtf8)
+            }
+            let hv_len = read_zigzag32(rec_slice, mut rpos)?
+            let hv: Option[Bytes] = if hv_len == -1 {
+                None
+            } else if hv_len < -1 {
+                return Error(BadFrame)
+            } else {
+                let hvl: u64 = int.widen(int.truncate::[i32, u32](hv_len))
+                if hvl > list.len(rec_slice) - rpos {
+                    return Error(Truncated)
+                }
+                let hb = clone(list.slice(rec_slice, rpos, rpos + hvl))
+                rpos += hvl
+                Some(take hb)
+            }
+            list.push(mut headers, (take hk, take hv))
+        }
+        list.push(
+            mut recs,
+            BatchRecord(
+                offset_delta: off_delta,
+                timestamp_delta: ts_delta,
+                key: take key,
+                value: take value,
+                headers: take headers,
+            ),
+        )
+    }
+    Ok(take recs)
+}
+
+pub fn decode_record_batches(
+    data: View[Bytes],
+    max_output: u64,
+    allow_partial_tail: bool,
+) -> Result[List[RecordBatch], WireError] {
+    let total = list.len(data)
+    let mut pos = 0u64
+    let mut out: List[RecordBatch] = list.new()
+    while pos < total {
+        let rem = total - pos
+        if rem < 12 {
+            if allow_partial_tail && list.len(out) > 0 {
+                break
+            }
+            return Error(Truncated)
+        }
+        let batch_start = pos
+        let base_offset = read_i64(data, mut pos)?
+        let batch_len = read_i32(data, mut pos)?
+        if batch_len < 49 {
+            return Error(BadFrame)
+        }
+        let blen: u64 = int.widen(int.truncate::[i32, u32](batch_len))
+        if blen > total - pos {
+            if allow_partial_tail && list.len(out) > 0 {
+                break
+            }
+            return Error(Truncated)
+        }
+        let batch_end = pos + blen
+        let leader_epoch = read_i32(data, mut pos)?
+        let magic = read_i8(data, mut pos)?
+        if magic != 2 {
+            return Error(BadMagic)
+        }
+        let expected_crc = read_u32(data, mut pos)?
+        let crc_slice = list.slice(data, batch_start + 21, batch_end)
+        let actual_crc = crc32c.update(0u32, clone(crc_slice))
+        if actual_crc != expected_crc {
+            return Error(BadCrc)
+        }
+        let attrs = read_i16(data, mut pos)?
+        let _last_offset_delta = read_i32(data, mut pos)?
+        let base_ts = read_i64(data, mut pos)?
+        let max_ts = read_i64(data, mut pos)?
+        let producer_id = read_i64(data, mut pos)?
+        let producer_epoch = read_i16(data, mut pos)?
+        let base_seq = read_i32(data, mut pos)?
+        let rec_count = read_i32(data, mut pos)?
+        if rec_count < 0 {
+            return Error(BadFrame)
+        }
+        let comp_code: u8 = int.truncate::[i16, u8](attrs & 7i16)
+        let comp = compression_from_code(comp_code)?
+        let is_control = (attrs & 0x20i16) != 0
+        let payload = list.slice(data, pos, batch_end)
+        pos = batch_end
+        let mut raw_records: Bytes = list.new()
+        decompress_payload(comp, payload, max_output, mut raw_records)?
+        let records = if is_control {
+            list.new()
+        } else {
+            decode_record_list(view raw_records, int.widen(int.truncate::[i32, u32](rec_count)))?
+        }
+        list.push(
+            mut out,
+            RecordBatch(
+                base_offset: base_offset,
+                partition_leader_epoch: leader_epoch,
+                compression: comp,
+                is_control: is_control,
+                base_timestamp: base_ts,
+                max_timestamp: max_ts,
+                producer_id: producer_id,
+                producer_epoch: producer_epoch,
+                base_sequence: base_seq,
+                records: take records,
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+pub fn encode_request_frame(
+    api_key: i16,
+    api_version: i16,
+    correlation_id: i32,
+    client_id: String,
+    flexible_header: bool,
+    body: View[Bytes],
+) -> Bytes {
+    let cid_bytes = string.as_bytes(client_id)
+    let hdr_len = 2
+        + 2
+        + 4
+        + 2
+        + list.len(cid_bytes)
+        + (
+            if flexible_header {
+                1
+            } else {
+                0
+            }
+        )
+    let frame_len = hdr_len + list.len(body)
+    let mut out: Bytes = list.with_capacity(4 + frame_len)
+    put_i32(mut out, int.truncate::[u64, i32](frame_len))
+    put_i16(mut out, api_key)
+    put_i16(mut out, api_version)
+    put_i32(mut out, correlation_id)
+    put_string(mut out, client_id)
+    if flexible_header {
+        put_empty_tags(mut out)
+    }
+    list.append(mut out, body)
+    take out
+}
+
+pub fn decode_response_header(
+    data: View[Bytes],
+    mut pos: u64,
+    flexible_header: bool,
+) -> Result[i32, WireError] noalloc {
+    let corr_id = read_i32(data, mut pos)?
+    if flexible_header {
+        skip_tags(data, mut pos)?
+    }
+    Ok(corr_id)
+}
+
+pub type ApiVersionRange: key {
+    api_key: i16,
+    min_version: i16,
+    max_version: i16
+}
+
+pub type ApiVersionsResponse {
+    error_code: i16,
+    apis: List[ApiVersionRange],
+    throttle_time_ms: i32
+}
+
+pub fn encode_api_versions_request(
+    version: i16,
+    software_name: String,
+    software_version: String,
+) -> Bytes {
+    let mut body: Bytes = list.new()
+    if version >= 3 {
+        put_compact_string(mut body, software_name)
+        put_compact_string(mut body, software_version)
+        put_empty_tags(mut body)
+    }
+    take body
+}
+
+pub fn decode_api_versions_response(
+    version: i16,
+    data: View[Bytes],
+    mut pos: u64,
+) -> Result[ApiVersionsResponse, WireError] {
+    let error_code = read_i16(data, mut pos)?
+    let flex = version >= 3 && error_code != ERR_UNSUPPORTED_VERSION
+    let count = read_flex_array_len(data, mut pos, flex)?
+    let mut apis: List[ApiVersionRange] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let k = read_i16(data, mut pos)?
+        let min_v = read_i16(data, mut pos)?
+        let max_v = read_i16(data, mut pos)?
+        if flex {
+            skip_tags(data, mut pos)?
+        }
+        list.push(mut apis, ApiVersionRange(api_key: k, min_version: min_v, max_version: max_v))
+    }
+    let throttle = if version >= 1 && error_code != ERR_UNSUPPORTED_VERSION {
+        read_i32(data, mut pos)?
+    } else {
+        0i32
+    }
+    if flex {
+        skip_tags(data, mut pos)?
+    }
+    Ok(ApiVersionsResponse(error_code: error_code, apis: take apis, throttle_time_ms: throttle))
+}
+
+pub type SaslHandshakeResponse {
+    error_code: i16,
+    mechanisms: List[String]
+}
+
+pub fn encode_sasl_handshake_request(mechanism: String) -> Bytes {
+    let mut body: Bytes = list.new()
+    put_string(mut body, mechanism)
+    take body
+}
+
+pub fn decode_sasl_handshake_response(
+    data: View[Bytes],
+    mut pos: u64,
+) -> Result[SaslHandshakeResponse, WireError] {
+    let error_code = read_i16(data, mut pos)?
+    let count = read_array_len(data, mut pos)?
+    let mut mechs: List[String] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        list.push(mut mechs, read_string(data, mut pos)?)
+    }
+    Ok(SaslHandshakeResponse(error_code: error_code, mechanisms: take mechs))
+}
+
+pub type SaslAuthResponse {
+    error_code: i16,
+    error_message: Option[String],
+    auth_bytes: Bytes,
+    session_lifetime_ms: i64
+}
+
+pub fn encode_sasl_auth_request(version: i16, auth_bytes: View[Bytes]) -> Bytes {
+    let mut body: Bytes = list.new()
+    if version >= 2 {
+        put_compact_bytes(mut body, auth_bytes)
+        put_empty_tags(mut body)
+    } else {
+        put_bytes(mut body, auth_bytes)
+    }
+    take body
+}
+
+pub fn decode_sasl_auth_response(
+    version: i16,
+    data: View[Bytes],
+    mut pos: u64,
+) -> Result[SaslAuthResponse, WireError] {
+    let flex = version >= 2
+    let error_code = read_i16(data, mut pos)?
+    let error_message = read_flex_nullable_string(data, mut pos, flex)?
+    let auth_bytes = if flex {
+        read_compact_bytes(data, mut pos)?
+    } else {
+        read_bytes(data, mut pos)?
+    }
+    let lifetime = if version >= 1 {
+        read_i64(data, mut pos)?
+    } else {
+        0i64
+    }
+    if flex {
+        skip_tags(data, mut pos)?
+    }
+    Ok(SaslAuthResponse(
+        error_code: error_code,
+        error_message: take error_message,
+        auth_bytes: take auth_bytes,
+        session_lifetime_ms: lifetime,
+    ))
+}
+
+pub type BrokerMeta {
+    node_id: i32,
+    host: String,
+    port: i32
+}
+
+pub type PartitionMeta {
+    error_code: i16,
+    partition_index: i32,
+    leader_id: i32,
+    leader_epoch: i32
+}
+
+pub type TopicMeta {
+    error_code: i16,
+    name: String,
+    partitions: List[PartitionMeta]
+}
+
+pub type MetadataResponse {
+    brokers: List[BrokerMeta],
+    controller_id: i32,
+    topics: List[TopicMeta]
+}
+
+pub fn encode_metadata_request(version: i16, topics: Option[View[List[String]]]) -> Bytes {
+    let flex = version >= 9
+    let mut body: Bytes = list.new()
+    match topics {
+        None => if flex {
+            put_uvarint(mut body, 0)
+        } else {
+            put_i32(mut body, -1i32)
+        },
+        Some(ts) => {
+            put_flex_array_len(mut body, flex, list.len(ts))
+            for i in 0u64 .. list.len(ts) {
+                put_flex_string(mut body, flex, ts[i])
+                if flex {
+                    put_empty_tags(mut body)
+                }
+            }
+        },
+    }
+    if version >= 4 {
+        put_i8(mut body, 1i8)
+    }
+    if version >= 8 {
+        put_i8(mut body, 0i8)
+        put_i8(mut body, 0i8)
+    }
+    if flex {
+        put_empty_tags(mut body)
+    }
+    take body
+}
+
+pub fn decode_metadata_response(
+    version: i16,
+    data: View[Bytes],
+    mut pos: u64,
+) -> Result[MetadataResponse, WireError] {
+    let flex = version >= 9
+    if version >= 3 {
+        let _throttle = read_i32(data, mut pos)?
+    }
+    let broker_count = read_flex_array_len(data, mut pos, flex)?
+    let mut brokers: List[BrokerMeta] = list.with_capacity(broker_count)
+    for _ in 0u64 .. broker_count {
+        let node_id = read_i32(data, mut pos)?
+        let host = read_flex_string(data, mut pos, flex)?
+        let port = read_i32(data, mut pos)?
+        if version >= 1 {
+            let _rack = read_flex_nullable_string(data, mut pos, flex)?
+        }
+        if flex {
+            skip_tags(data, mut pos)?
+        }
+        list.push(mut brokers, BrokerMeta(node_id: node_id, host: take host, port: port))
+    }
+    if version >= 2 {
+        let _cluster_id = read_flex_nullable_string(data, mut pos, flex)?
+    }
+    let controller_id = if version >= 1 {
+        read_i32(data, mut pos)?
+    } else {
+        -1i32
+    }
+    let topic_count = read_flex_array_len(data, mut pos, flex)?
+    let mut topics: List[TopicMeta] = list.with_capacity(topic_count)
+    for _ in 0u64 .. topic_count {
+        let terror = read_i16(data, mut pos)?
+        let tname = read_flex_string(data, mut pos, flex)?
+        if version >= 1 {
+            let _is_internal = read_bool(data, mut pos)?
+        }
+        let pcount = read_flex_array_len(data, mut pos, flex)?
+        let mut parts: List[PartitionMeta] = list.with_capacity(pcount)
+        for _ in 0u64 .. pcount {
+            let perror = read_i16(data, mut pos)?
+            let pindex = read_i32(data, mut pos)?
+            let leader_id = read_i32(data, mut pos)?
+            let leader_epoch = if version >= 7 {
+                read_i32(data, mut pos)?
+            } else {
+                -1i32
+            }
+            let rcount = read_flex_array_len(data, mut pos, flex)?
+            for _ in 0u64 .. rcount {
+                let _ = read_i32(data, mut pos)?
+            }
+            let icount = read_flex_array_len(data, mut pos, flex)?
+            for _ in 0u64 .. icount {
+                let _ = read_i32(data, mut pos)?
+            }
+            if version >= 5 {
+                let ocount = read_flex_array_len(data, mut pos, flex)?
+                for _ in 0u64 .. ocount {
+                    let _ = read_i32(data, mut pos)?
+                }
+            }
+            if flex {
+                skip_tags(data, mut pos)?
+            }
+            list.push(
+                mut parts,
+                PartitionMeta(
+                    error_code: perror,
+                    partition_index: pindex,
+                    leader_id: leader_id,
+                    leader_epoch: leader_epoch,
+                ),
+            )
+        }
+        if version >= 8 {
+            let _tauth = read_i32(data, mut pos)?
+        }
+        if flex {
+            skip_tags(data, mut pos)?
+        }
+        list.push(
+            mut topics,
+            TopicMeta(error_code: terror, name: take tname, partitions: take parts),
+        )
+    }
+    if version >= 8 {
+        let _cauth = read_i32(data, mut pos)?
+    }
+    if flex {
+        skip_tags(data, mut pos)?
+    }
+    Ok(MetadataResponse(brokers: take brokers, controller_id: controller_id, topics: take topics))
+}
+
+pub type InitProducerIdResponse {
+    throttle_time_ms: i32,
+    error_code: i16,
+    producer_id: i64,
+    producer_epoch: i16
+}
+
+pub fn encode_init_producer_id_request(version: i16, timeout_ms: i32) -> Bytes {
+    let flex = version >= 2
+    let mut body: Bytes = list.new()
+    put_flex_nullable_string(mut body, flex, None)
+    put_i32(mut body, timeout_ms)
+    if version >= 3 {
+        put_i64(mut body, -1i64)
+        put_i16(mut body, -1i16)
+    }
+    if flex {
+        put_empty_tags(mut body)
+    }
+    take body
+}
+
+pub fn decode_init_producer_id_response(
+    version: i16,
+    data: View[Bytes],
+    mut pos: u64,
+) -> Result[InitProducerIdResponse, WireError] noalloc {
+    let flex = version >= 2
+    let throttle = read_i32(data, mut pos)?
+    let error_code = read_i16(data, mut pos)?
+    let pid = read_i64(data, mut pos)?
+    let epoch = read_i16(data, mut pos)?
+    if flex {
+        skip_tags(data, mut pos)?
+    }
+    Ok(InitProducerIdResponse(
+        throttle_time_ms: throttle,
+        error_code: error_code,
+        producer_id: pid,
+        producer_epoch: epoch,
+    ))
+}
+
+pub type ProducePartitionReq {
+    partition: i32,
+    batch_bytes: Bytes
+}
+
+pub type ProduceTopicReq {
+    topic: String,
+    partitions: List[ProducePartitionReq]
+}
+
+pub type ProducePartitionResp {
+    topic: String,
+    partition: i32,
+    error_code: i16,
+    base_offset: i64,
+    log_append_time_ms: i64
+}
+
+pub fn encode_produce_request(
+    version: i16,
+    acks: i16,
+    timeout_ms: i32,
+    topics: View[List[ProduceTopicReq]],
+) -> Bytes {
+    let flex = version >= 9
+    let mut body: Bytes = list.new()
+    put_flex_nullable_string(mut body, flex, None)
+    put_i16(mut body, acks)
+    put_i32(mut body, timeout_ms)
+    put_flex_array_len(mut body, flex, list.len(topics))
+    for i in 0u64 .. list.len(topics) {
+        put_flex_string(mut body, flex, topics[i].topic)
+        let pcount = list.len(topics[i].partitions)
+        put_flex_array_len(mut body, flex, pcount)
+        for j in 0u64 .. pcount {
+            put_i32(mut body, topics[i].partitions[j].partition)
+            if flex {
+                put_compact_nullable_bytes(mut body, Some(view topics[i].partitions[j].batch_bytes))
+                put_empty_tags(mut body)
+            } else {
+                put_nullable_bytes(mut body, Some(view topics[i].partitions[j].batch_bytes))
+            }
+        }
+        if flex {
+            put_empty_tags(mut body)
+        }
+    }
+    if flex {
+        put_empty_tags(mut body)
+    }
+    take body
+}
+
+pub fn decode_produce_response(
+    version: i16,
+    data: View[Bytes],
+    mut pos: u64,
+) -> Result[List[ProducePartitionResp], WireError] {
+    let flex = version >= 9
+    let tcount = read_flex_array_len(data, mut pos, flex)?
+    let mut out: List[ProducePartitionResp] = list.new()
+    for _ in 0u64 .. tcount {
+        let tname = read_flex_string(data, mut pos, flex)?
+        let pcount = read_flex_array_len(data, mut pos, flex)?
+        for _ in 0u64 .. pcount {
+            let pindex = read_i32(data, mut pos)?
+            let err = read_i16(data, mut pos)?
+            let base_off = read_i64(data, mut pos)?
+            let log_ts = read_i64(data, mut pos)?
+            let _log_start = read_i64(data, mut pos)?
+            if version >= 8 {
+                let rerr_count = read_flex_array_len(data, mut pos, flex)?
+                for _ in 0u64 .. rerr_count {
+                    let _bi = read_i32(data, mut pos)?
+                    let _bm = read_flex_nullable_string(data, mut pos, flex)?
+                    if flex {
+                        skip_tags(data, mut pos)?
+                    }
+                }
+                let _emsg = read_flex_nullable_string(data, mut pos, flex)?
+            }
+            if flex {
+                skip_tags(data, mut pos)?
+            }
+            list.push(
+                mut out,
+                ProducePartitionResp(
+                    topic: clone(tname),
+                    partition: pindex,
+                    error_code: err,
+                    base_offset: base_off,
+                    log_append_time_ms: log_ts,
+                ),
+            )
+        }
+        if flex {
+            skip_tags(data, mut pos)?
+        }
+    }
+    let _throttle = read_i32(data, mut pos)?
+    if flex {
+        skip_tags(data, mut pos)?
+    }
+    Ok(take out)
+}
+
+pub type FetchPartitionResp {
+    topic: String,
+    partition: i32,
+    error_code: i16,
+    high_watermark: i64,
+    records: Option[Bytes]
+}
+
+pub fn encode_fetch_request(
+    version: i16,
+    max_wait_ms: i32,
+    min_bytes: i32,
+    max_bytes: i32,
+    topic: String,
+    partition: i32,
+    fetch_offset: i64,
+    leader_epoch: i32,
+) -> Bytes {
+    let flex = version >= 12
+    let mut body: Bytes = list.new()
+    put_i32(mut body, -1i32)
+    put_i32(mut body, max_wait_ms)
+    put_i32(mut body, min_bytes)
+    put_i32(mut body, max_bytes)
+    put_i8(mut body, 0i8)
+    put_i32(mut body, 0i32)
+    put_i32(mut body, -1i32)
+    put_flex_array_len(mut body, flex, 1)
+    put_flex_string(mut body, flex, topic)
+    put_flex_array_len(mut body, flex, 1)
+    put_i32(mut body, partition)
+    if version >= 9 {
+        put_i32(mut body, leader_epoch)
+    }
+    put_i64(mut body, fetch_offset)
+    if version >= 12 {
+        put_i32(mut body, -1i32)
+    }
+    put_i64(mut body, -1i64)
+    put_i32(mut body, max_bytes)
+    if flex {
+        put_empty_tags(mut body)
+        put_empty_tags(mut body)
+    }
+    put_flex_array_len(mut body, flex, 0)
+    if version >= 11 {
+        put_flex_string(mut body, flex, "")
+    }
+    if flex {
+        put_empty_tags(mut body)
+    }
+    take body
+}
+
+pub fn decode_fetch_response(
+    version: i16,
+    data: View[Bytes],
+    mut pos: u64,
+) -> Result[(i16, List[FetchPartitionResp]), WireError] {
+    let flex = version >= 12
+    let _throttle = read_i32(data, mut pos)?
+    let top_err = read_i16(data, mut pos)?
+    let _session_id = read_i32(data, mut pos)?
+    let tcount = read_flex_array_len(data, mut pos, flex)?
+    let mut out: List[FetchPartitionResp] = list.new()
+    for _ in 0u64 .. tcount {
+        let tname = read_flex_string(data, mut pos, flex)?
+        let pcount = read_flex_array_len(data, mut pos, flex)?
+        for _ in 0u64 .. pcount {
+            let pindex = read_i32(data, mut pos)?
+            let err = read_i16(data, mut pos)?
+            let hw = read_i64(data, mut pos)?
+            let _lso = read_i64(data, mut pos)?
+            let _log_start = read_i64(data, mut pos)?
+            let aborted = read_flex_array_len(data, mut pos, flex)?
+            for _ in 0u64 .. aborted {
+                let _pid = read_i64(data, mut pos)?
+                let _fo = read_i64(data, mut pos)?
+                if flex {
+                    skip_tags(data, mut pos)?
+                }
+            }
+            if version >= 11 {
+                let _pref = read_i32(data, mut pos)?
+            }
+            let recs = if flex {
+                read_compact_nullable_bytes(data, mut pos)?
+            } else {
+                read_nullable_bytes(data, mut pos)?
+            }
+            if flex {
+                skip_tags(data, mut pos)?
+            }
+            list.push(
+                mut out,
+                FetchPartitionResp(
+                    topic: clone(tname),
+                    partition: pindex,
+                    error_code: err,
+                    high_watermark: hw,
+                    records: take recs,
+                ),
+            )
+        }
+        if flex {
+            skip_tags(data, mut pos)?
+        }
+    }
+    if flex {
+        skip_tags(data, mut pos)?
+    }
+    Ok((top_err, take out))
+}
+
+pub type ListOffsetsPartitionResp {
+    topic: String,
+    partition: i32,
+    error_code: i16,
+    timestamp: i64,
+    offset: i64
+}
+
+pub fn encode_list_offsets_request(
+    version: i16,
+    topic: String,
+    partition: i32,
+    leader_epoch: i32,
+    timestamp_ms: i64,
+) -> Bytes {
+    let flex = version >= 6
+    let mut body: Bytes = list.new()
+    put_i32(mut body, -1i32)
+    if version >= 2 {
+        put_i8(mut body, 0i8)
+    }
+    put_flex_array_len(mut body, flex, 1)
+    put_flex_string(mut body, flex, topic)
+    put_flex_array_len(mut body, flex, 1)
+    put_i32(mut body, partition)
+    if version >= 4 {
+        put_i32(mut body, leader_epoch)
+    }
+    put_i64(mut body, timestamp_ms)
+    if flex {
+        put_empty_tags(mut body)
+        put_empty_tags(mut body)
+        put_empty_tags(mut body)
+    }
+    take body
+}
+
+pub fn decode_list_offsets_response(
+    version: i16,
+    data: View[Bytes],
+    mut pos: u64,
+) -> Result[List[ListOffsetsPartitionResp], WireError] {
+    let flex = version >= 6
+    if version >= 2 {
+        let _throttle = read_i32(data, mut pos)?
+    }
+    let tcount = read_flex_array_len(data, mut pos, flex)?
+    let mut out: List[ListOffsetsPartitionResp] = list.new()
+    for _ in 0u64 .. tcount {
+        let tname = read_flex_string(data, mut pos, flex)?
+        let pcount = read_flex_array_len(data, mut pos, flex)?
+        for _ in 0u64 .. pcount {
+            let pindex = read_i32(data, mut pos)?
+            let err = read_i16(data, mut pos)?
+            let ts = read_i64(data, mut pos)?
+            let off = read_i64(data, mut pos)?
+            if version >= 4 {
+                let _ep = read_i32(data, mut pos)?
+            }
+            if flex {
+                skip_tags(data, mut pos)?
+            }
+            list.push(
+                mut out,
+                ListOffsetsPartitionResp(
+                    topic: clone(tname),
+                    partition: pindex,
+                    error_code: err,
+                    timestamp: ts,
+                    offset: off,
+                ),
+            )
+        }
+        if flex {
+            skip_tags(data, mut pos)?
+        }
+    }
+    if flex {
+        skip_tags(data, mut pos)?
+    }
+    Ok(take out)
+}
+
+pub type FindCoordinatorResponse {
+    error_code: i16,
+    node_id: i32,
+    host: String,
+    port: i32
+}
+
+pub fn encode_find_coordinator_request(version: i16, group: String) -> Bytes {
+    let flex = version >= 3
+    let mut body: Bytes = list.new()
+    put_flex_string(mut body, flex, group)
+    if version >= 1 {
+        put_i8(mut body, 0i8)
+    }
+    if flex {
+        put_empty_tags(mut body)
+    }
+    take body
+}
+
+pub fn decode_find_coordinator_response(
+    version: i16,
+    data: View[Bytes],
+    mut pos: u64,
+) -> Result[FindCoordinatorResponse, WireError] {
+    let flex = version >= 3
+    if version >= 1 {
+        let _throttle = read_i32(data, mut pos)?
+    }
+    let err = read_i16(data, mut pos)?
+    if version >= 1 {
+        let _emsg = read_flex_nullable_string(data, mut pos, flex)?
+    }
+    let node_id = read_i32(data, mut pos)?
+    let host = read_flex_string(data, mut pos, flex)?
+    let port = read_i32(data, mut pos)?
+    if flex {
+        skip_tags(data, mut pos)?
+    }
+    Ok(FindCoordinatorResponse(error_code: err, node_id: node_id, host: take host, port: port))
+}
+
+pub fn encode_offset_commit_request(
+    version: i16,
+    group: String,
+    topic: String,
+    partition: i32,
+    offset: i64,
+) -> Bytes {
+    let flex = version >= 8
+    let mut body: Bytes = list.new()
+    put_flex_string(mut body, flex, group)
+    put_i32(mut body, -1i32)
+    put_flex_string(mut body, flex, "")
+    if version >= 7 {
+        put_flex_nullable_string(mut body, flex, None)
+    }
+    put_flex_array_len(mut body, flex, 1)
+    put_flex_string(mut body, flex, topic)
+    put_flex_array_len(mut body, flex, 1)
+    put_i32(mut body, partition)
+    put_i64(mut body, offset)
+    if version >= 6 {
+        put_i32(mut body, -1i32)
+    }
+    put_flex_nullable_string(mut body, flex, None)
+    if flex {
+        put_empty_tags(mut body)
+        put_empty_tags(mut body)
+        put_empty_tags(mut body)
+    }
+    take body
+}
+
+pub fn decode_offset_commit_response(
+    version: i16,
+    data: View[Bytes],
+    mut pos: u64,
+) -> Result[i16, WireError] {
+    let flex = version >= 8
+    if version >= 3 {
+        let _throttle = read_i32(data, mut pos)?
+    }
+    let tcount = read_flex_array_len(data, mut pos, flex)?
+    let mut first_err: i16 = 0
+    for _ in 0u64 .. tcount {
+        let _tname = read_flex_string(data, mut pos, flex)?
+        let pcount = read_flex_array_len(data, mut pos, flex)?
+        for _ in 0u64 .. pcount {
+            let _pindex = read_i32(data, mut pos)?
+            let err = read_i16(data, mut pos)?
+            if first_err == 0 && err != 0 {
+                first_err = err
+            }
+            if flex {
+                skip_tags(data, mut pos)?
+            }
+        }
+        if flex {
+            skip_tags(data, mut pos)?
+        }
+    }
+    if flex {
+        skip_tags(data, mut pos)?
+    }
+    Ok(first_err)
+}
+
+pub type OffsetFetchResult {
+    error_code: i16,
+    offset: i64
+}
+
+pub fn encode_offset_fetch_request(
+    version: i16,
+    group: String,
+    topic: String,
+    partition: i32,
+) -> Bytes {
+    let flex = version >= 6
+    let mut body: Bytes = list.new()
+    put_flex_string(mut body, flex, group)
+    put_flex_array_len(mut body, flex, 1)
+    put_flex_string(mut body, flex, topic)
+    put_flex_array_len(mut body, flex, 1)
+    put_i32(mut body, partition)
+    if flex {
+        put_empty_tags(mut body)
+        put_empty_tags(mut body)
+    }
+    if version >= 7 {
+        put_i8(mut body, 0i8)
+    }
+    if flex {
+        put_empty_tags(mut body)
+    }
+    take body
+}
+
+pub fn decode_offset_fetch_response(
+    version: i16,
+    data: View[Bytes],
+    mut pos: u64,
+) -> Result[OffsetFetchResult, WireError] {
+    let flex = version >= 6
+    if version >= 3 {
+        let _throttle = read_i32(data, mut pos)?
+    }
+    let tcount = read_flex_array_len(data, mut pos, flex)?
+    let mut found_err: i16 = 0
+    let mut found_offset: i64 = -1
+    for _ in 0u64 .. tcount {
+        let _tname = read_flex_string(data, mut pos, flex)?
+        let pcount = read_flex_array_len(data, mut pos, flex)?
+        for _ in 0u64 .. pcount {
+            let _pindex = read_i32(data, mut pos)?
+            found_offset = read_i64(data, mut pos)?
+            if version >= 5 {
+                let _ep = read_i32(data, mut pos)?
+            }
+            let _meta = read_flex_nullable_string(data, mut pos, flex)?
+            let err = read_i16(data, mut pos)?
+            if found_err == 0 && err != 0 {
+                found_err = err
+            }
+            if flex {
+                skip_tags(data, mut pos)?
+            }
+        }
+        if flex {
+            skip_tags(data, mut pos)?
+        }
+    }
+    if version >= 2 {
+        let top_err = read_i16(data, mut pos)?
+        if found_err == 0 && top_err != 0 {
+            found_err = top_err
+        }
+    }
+    if flex {
+        skip_tags(data, mut pos)?
+    }
+    Ok(OffsetFetchResult(error_code: found_err, offset: found_offset))
+}

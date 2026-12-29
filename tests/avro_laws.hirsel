@@ -1,0 +1,238 @@
+fn ref_crc64avro(b: View[Bytes]) -> u64 noalloc {
+    let poly: u64 = 0xc15d213aa4d7a795
+    let mut fp = poly
+    for i in 0u64 .. list.len(b) {
+        fp ^= int.widen(b[i])
+        for _ in 0u32 .. 8 {
+            let mask = if (fp & 1u64) != 0 {
+                poly
+            } else {
+                0u64
+            }
+            fp = (fp >> 1) ^ mask
+        }
+    }
+    fp
+}
+
+@test
+fn avro_canonical_form_and_rabin_vectors() {
+    let p_null = result.unwrap(avro.parse_schema(view "\"null\""))
+    assert(avro.canonical_form(p_null) == "\"null\"")
+    assert(avro.fingerprint_rabin(p_null) == 0x63dd24e7cc258f8au64)
+    assert(avro.fingerprint_rabin(p_null) == ref_crc64avro(string.as_bytes("\"null\"")))
+
+    let p_bool = result.unwrap(avro.parse_schema(view "{\"type\": \"boolean\", \"doc\": \"flag\"}"))
+    assert(avro.canonical_form(p_bool) == "\"boolean\"")
+    assert(avro.fingerprint_rabin(p_bool) == 0x9f42fc78a4d4f764u64)
+
+    let p_int = result
+        .unwrap(avro.parse_schema(view "{\"type\": \"int\", \"logicalType\": \"date\"}"))
+    assert(avro.canonical_form(p_int) == "\"int\"")
+    assert(avro.fingerprint_rabin(p_int) == 0x7275d51a3f395c8fu64)
+
+    let p_long = result.unwrap(avro.parse_schema(view "\"long\""))
+    assert(avro.canonical_form(p_long) == "\"long\"")
+    assert(avro.fingerprint_rabin(p_long) == 0xd054e14493f41db7u64)
+
+    let p_float = result.unwrap(avro.parse_schema(view "\"float\""))
+    assert(avro.canonical_form(p_float) == "\"float\"")
+    assert(avro.fingerprint_rabin(p_float) == 0x4d7c02cb3ea8d790u64)
+
+    let p_double = result.unwrap(avro.parse_schema(view "\"double\""))
+    assert(avro.canonical_form(p_double) == "\"double\"")
+    assert(avro.fingerprint_rabin(p_double) == 0x8e7535c032ab957eu64)
+
+    let p_bytes = result.unwrap(avro.parse_schema(view "\"bytes\""))
+    assert(avro.canonical_form(p_bytes) == "\"bytes\"")
+    assert(avro.fingerprint_rabin(p_bytes) == 0x4fc016dac3201965u64)
+
+    let p_string = result.unwrap(avro.parse_schema(view "\"string\""))
+    assert(avro.canonical_form(p_string) == "\"string\"")
+    assert(avro.fingerprint_rabin(p_string) == 0x8f014872634503c7u64)
+
+    if let Error(avro.InvalidSchema(_)) = avro.parse_schema(view "[]") {} else {
+        assert(false)
+    }
+    let empty_union = avro.Union([])
+    assert(avro.canonical_form(empty_union) == "[]")
+    assert(avro.fingerprint_rabin(empty_union) == 0xeec6e173d23fb9d1u64)
+
+    let rec_json =
+        "{\"type\": \"record\", \"name\": \"Event\", \"namespace\": \"com.example\", \"doc\": \"Stripped documentation\", \"aliases\": [\"OldEvent\"], \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"doc\": \"primary id\", \"order\": \"ascending\"}, {\"name\": \"tag\", \"type\": [\"null\", \"string\"], \"default\": null, \"aliases\": [\"label\"]}, {\"name\": \"status\", \"type\": {\"type\": \"enum\", \"name\": \"Status\", \"doc\": \"st\", \"symbols\": [\"OPEN\", \"CLOSED\"], \"default\": \"OPEN\"}}, {\"name\": \"hash\", \"type\": {\"type\": \"fixed\", \"name\": \"Md5\", \"size\": 16, \"aliases\": [\"Hash16\"]}}]}"
+    let rec_schema = result.unwrap(avro.parse_schema(view rec_json))
+    let expected_pcf =
+        "{\"name\":\"com.example.Event\",\"type\":\"record\",\"fields\":[{\"name\":\"id\",\"type\":\"long\"},{\"name\":\"tag\",\"type\":[\"null\",\"string\"]},{\"name\":\"status\",\"type\":{\"name\":\"com.example.Status\",\"type\":\"enum\",\"symbols\":[\"OPEN\",\"CLOSED\"]}},{\"name\":\"hash\",\"type\":{\"name\":\"com.example.Md5\",\"type\":\"fixed\",\"size\":16}}]}"
+    assert(avro.canonical_form(rec_schema) == expected_pcf)
+    assert(avro.fingerprint_rabin(rec_schema) == ref_crc64avro(string.as_bytes(expected_pcf)))
+
+    let linked_json =
+        "{\"type\": \"record\", \"name\": \"Node\", \"namespace\": \"list.ns\", \"fields\": [{\"name\": \"val\", \"type\": \"int\"}, {\"name\": \"next\", \"type\": [\"null\", \"Node\"]}, {\"name\": \"prev\", \"type\": [\"null\", \"list.ns.Node\"]}]}"
+    let linked = result.unwrap(avro.parse_schema(view linked_json))
+    let linked_pcf =
+        "{\"name\":\"list.ns.Node\",\"type\":\"record\",\"fields\":[{\"name\":\"val\",\"type\":\"int\"},{\"name\":\"next\",\"type\":[\"null\",\"list.ns.Node\"]},{\"name\":\"prev\",\"type\":[\"null\",\"list.ns.Node\"]}]}"
+    assert(avro.canonical_form(linked) == linked_pcf)
+    assert(avro.fingerprint_rabin(linked) == ref_crc64avro(string.as_bytes(linked_pcf)))
+
+    let shared_json =
+        "{\"type\": \"record\", \"name\": \"Pair\", \"namespace\": \"p\", \"fields\": [{\"name\": \"a\", \"type\": {\"type\": \"fixed\", \"name\": \"Id\", \"size\": 4}}, {\"name\": \"b\", \"type\": \"Id\"}]}"
+    let shared = result.unwrap(avro.parse_schema(view shared_json))
+    let shared_pcf =
+        "{\"name\":\"p.Pair\",\"type\":\"record\",\"fields\":[{\"name\":\"a\",\"type\":{\"name\":\"p.Id\",\"type\":\"fixed\",\"size\":4}},{\"name\":\"b\",\"type\":\"p.Id\"}]}"
+    assert(avro.canonical_form(shared) == shared_pcf)
+}
+
+@test
+fn avro_schema_evolution_matrix() {
+    let writer_json =
+        "{\"type\": \"record\", \"name\": \"UserV1\", \"namespace\": \"acme\", \"fields\": [{\"name\": \"age\", \"type\": \"int\"}, {\"name\": \"dropped_nested\", \"type\": {\"type\": \"array\", \"items\": {\"type\": \"map\", \"values\": \"string\"}}}, {\"name\": \"full_name\", \"type\": \"string\"}, {\"name\": \"raw_code\", \"type\": \"bytes\"}, {\"name\": \"score\", \"type\": \"float\"}, {\"name\": \"tier\", \"type\": {\"type\": \"enum\", \"name\": \"Tier\", \"symbols\": [\"FREE\", \"LEGACY\", \"PRO\"]}}, {\"name\": \"note\", \"type\": [\"null\", \"int\"]}]}"
+    let reader_json =
+        "{\"type\": \"record\", \"name\": \"UserV2\", \"namespace\": \"acme\", \"aliases\": [\"UserV1\"], \"fields\": [{\"name\": \"name\", \"aliases\": [\"full_name\"], \"type\": \"bytes\"}, {\"name\": \"code_text\", \"aliases\": [\"raw_code\"], \"type\": \"string\"}, {\"name\": \"age\", \"type\": \"double\"}, {\"name\": \"score\", \"type\": \"double\"}, {\"name\": \"tier\", \"type\": {\"type\": \"enum\", \"name\": \"Tier\", \"symbols\": [\"FREE\", \"PRO\", \"UNKNOWN\"], \"default\": \"UNKNOWN\"}}, {\"name\": \"note\", \"type\": [\"null\", \"long\", \"string\"]}, {\"name\": \"active\", \"type\": \"boolean\", \"default\": true}, {\"name\": \"country\", \"type\": \"string\", \"default\": \"US\"}]}"
+    let writer = result.unwrap(avro.parse_schema(view writer_json))
+    let reader = result.unwrap(avro.parse_schema(view reader_json))
+
+    let dropped_val = avro
+        .VArray([
+        avro.VMap([("k1", avro.VString("v1")), ("k2", avro.VString("v2"))]),
+        avro.VMap([]),
+    ])
+    let v1 = avro
+        .VRecord([
+        avro.VInt(42),
+        take dropped_val,
+        avro.VString("Ada"),
+        avro.VBytes(clone(b"OK")),
+        avro.VFloat(1.5f32),
+        avro.VString("LEGACY"),
+        avro.union_val(1, avro.VInt(-99)),
+    ])
+    let mut encoded: Bytes = list.new()
+    let () = result.unwrap(avro.encode(writer, v1, mut encoded))
+
+    let decoded = result.unwrap(avro.decode(writer, reader, view encoded))
+    let avro.VRecord(fields) = decoded else {
+        assert(false)
+        return
+    }
+    assert(list.len(fields) == 8)
+
+    if let avro.VBytes(name_b) = fields[0] {
+        assert(name_b == b"Ada")
+    } else {
+        assert(false)
+    }
+    if let avro.VString(code_s) = fields[1] {
+        assert(code_s == "OK")
+    } else {
+        assert(false)
+    }
+    if let avro.VDouble(age_d) = fields[2] {
+        assert(float.eq(age_d, 42.0f64))
+    } else {
+        assert(false)
+    }
+    if let avro.VDouble(score_d) = fields[3] {
+        assert(float.eq(score_d, 1.5f64))
+    } else {
+        assert(false)
+    }
+    if let avro.VString(tier_sym) = fields[4] {
+        assert(tier_sym == "UNKNOWN")
+    } else {
+        assert(false)
+    }
+    if let avro.VUnion(uidx, inner) = fields[5] {
+        assert(uidx == 1)
+        let unwrapped = box.unbox(clone(inner))
+        if let avro.VLong(nval) = unwrapped {
+            assert(nval == -99i64)
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+    if let avro.VBool(active) = fields[6] {
+        assert(active)
+    } else {
+        assert(false)
+    }
+    if let avro.VString(country) = fields[7] {
+        assert(country == "US")
+    } else {
+        assert(false)
+    }
+
+    let bad_reader = result
+        .unwrap(avro.parse_schema(
+        view "{\"type\":\"record\",\"name\":\"UserV3\",\"namespace\":\"acme\",\"aliases\":[\"UserV1\"],\"fields\":[{\"name\":\"required_missing\",\"type\":\"int\"}]}",
+    ))
+    if let Error(avro.Incompatible(_)) = avro.decode(writer, bad_reader, view encoded) {} else {
+        assert(false)
+    }
+}
+
+@test
+fn avro_recursive_and_registry_framing() {
+    let node_json =
+        "{\"type\": \"record\", \"name\": \"Node\", \"fields\": [{\"name\": \"v\", \"type\": \"int\"}, {\"name\": \"next\", \"type\": [\"null\", \"Node\"]}]}"
+    let schema = result.unwrap(avro.parse_schema(view node_json))
+    let tail = avro.VRecord([avro.VInt(2), avro.union_val(0, avro.VNull)])
+    let head = avro.VRecord([avro.VInt(1), avro.union_val(1, take tail)])
+
+    let mut framed: Bytes = list.new()
+    let () = result.unwrap(avro.frame_encode(0x01020304u32, schema, head, mut framed))
+    assert(framed[0] == 0x00u8)
+    assert(framed[1] == 0x01u8)
+    assert(framed[2] == 0x02u8)
+    assert(framed[3] == 0x03u8)
+    assert(framed[4] == 0x04u8)
+
+    let (sid, payload) = result.unwrap(avro.frame_decode(view framed))
+    assert(sid == 0x01020304u32)
+    let got = result.unwrap(avro.decode(schema, schema, payload))
+    if let avro.VRecord(fs) = got {
+        if let avro.VInt(v1) = fs[0] {
+            assert(v1 == 1)
+        } else {
+            assert(false)
+        }
+        if let avro.VUnion(u, binner) = fs[1] {
+            assert(u == 1)
+            let node2 = box.unbox(clone(binner))
+            if let avro.VRecord(fs2) = node2 {
+                if let avro.VInt(v2) = fs2[0] {
+                    assert(v2 == 2)
+                } else {
+                    assert(false)
+                }
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+
+    let reg_payload = result.unwrap(registry.frame_decode(view framed))
+    assert(reg_payload.0 == 0x01020304u32)
+    let schema_resp = "{\"schema\":\"{\\\"type\\\":\\\"int\\\"}\"}"
+    let parsed_schema = result.unwrap(registry.parse_schema_by_id_response(7u32, view schema_resp))
+    assert(parsed_schema.id == 7u32)
+    assert(avro.canonical_form(parsed_schema.schema) == "\"int\"")
+
+    let latest_resp =
+        "{\"subject\":\"orders-value\",\"version\":3,\"id\":42,\"schema\":\"\\\"string\\\"\"}"
+    let reg = result.unwrap(registry.parse_latest_version_response(view latest_resp))
+    assert(reg.id == 42u32)
+    assert(reg.version == Some(3u32))
+    assert(reg.subject == Some("orders-value"))
+    assert(avro.canonical_form(reg.schema) == "\"string\"")
+
+    let req_json = registry.encode_register_request(view "\"long\"")
+    let parsed_req = result.unwrap(registry.parse_schema_by_id_response(1u32, view req_json))
+    assert(avro.canonical_form(parsed_req.schema) == "\"long\"")
+    assert(result.unwrap(registry.parse_register_response(view "{\"id\":77}")) == 77u32)
+}

@@ -1,0 +1,330 @@
+fn sample_records() -> List[wire.BatchRecord] {
+    let mut big_payload: Bytes = list.with_capacity(2048)
+    for i in 0u64 .. 2048 {
+        list.push(mut big_payload, int.truncate::[u64, u8]((i % 16) + 65))
+    }
+    [
+        wire.BatchRecord(
+            offset_delta: 0,
+            timestamp_delta: 0,
+            key: None,
+            value: None,
+            headers: [("null-hdr", None), ("empty-hdr", Some(clone(b"")))],
+        ),
+        wire.BatchRecord(
+            offset_delta: 1,
+            timestamp_delta: 25,
+            key: Some(clone(b"")),
+            value: Some(clone(b"")),
+            headers: [],
+        ),
+        wire.BatchRecord(
+            offset_delta: 2,
+            timestamp_delta: 500,
+            key: Some(clone(b"order-1")),
+            value: Some(take big_payload),
+            headers: [("trace-id", Some(clone(b"abc-123"))), ("tombstone-hdr", None)],
+        ),
+    ]
+}
+
+fn assert_records_equal(a: View[List[wire.BatchRecord]], b: View[List[wire.BatchRecord]]) {
+    assert(list.len(a) == list.len(b))
+    for i in 0u64 .. list.len(a) {
+        assert(a[i].offset_delta == b[i].offset_delta)
+        assert(a[i].timestamp_delta == b[i].timestamp_delta)
+        match (a[i].key, b[i].key) {
+            (None, None) => {},
+            (Some(ak), Some(bk)) => assert(ak == bk),
+            (None, Some(_)) | (Some(_), None) => assert(false),
+        }
+        match (a[i].value, b[i].value) {
+            (None, None) => {},
+            (Some(av), Some(bv)) => assert(av == bv),
+            (None, Some(_)) | (Some(_), None) => assert(false),
+        }
+        assert(list.len(a[i].headers) == list.len(b[i].headers))
+        for j in 0u64 .. list.len(a[i].headers) {
+            assert(a[i].headers[j].0 == b[i].headers[j].0)
+            match (a[i].headers[j].1, b[i].headers[j].1) {
+                (None, None) => {},
+                (Some(ah), Some(bh)) => assert(ah == bh),
+                (None, Some(_)) | (Some(_), None) => assert(false),
+            }
+        }
+    }
+}
+
+@test
+fn record_batch_v2_roundtrip_and_framing() {
+    let recs = sample_records()
+    let codecs: List[wire.Compression] = [wire.None, wire.Gzip, wire.Snappy, wire.Lz4, wire.Zstd]
+    for ci in 0u64 .. list.len(codecs) {
+        let comp = codecs[ci]
+        let mut encoded: Bytes = list.new()
+        let () = result
+            .unwrap(wire.encode_record_batch(
+            100i64,
+            comp,
+            42i64,
+            3i16,
+            7i32,
+            1700000000000i64,
+            view recs,
+            mut encoded,
+        ))
+        assert(encoded[16] == 2u8)
+        let mut crc_pos = 17u64
+        let stored_crc = result.unwrap(wire.read_u32(view encoded, mut crc_pos))
+        let calc_crc = crc32c.update(0u32, clone(list.slice(encoded, 21, list.len(encoded))))
+        assert(stored_crc == calc_crc)
+
+        let decoded = result.unwrap(wire.decode_record_batches(view encoded, 1048576, false))
+        assert(list.len(decoded) == 1)
+        assert(decoded[0].base_offset == 100i64)
+        assert(decoded[0].compression == comp)
+        assert(decoded[0].producer_id == 42i64)
+        assert(decoded[0].producer_epoch == 3i16)
+        assert(decoded[0].base_sequence == 7i32)
+        assert(decoded[0].base_timestamp == 1700000000000i64)
+        assert(decoded[0].max_timestamp == 1700000000500i64)
+        assert_records_equal(view recs, view decoded[0].records)
+
+        let mut rebaked = clone(encoded)
+        rebaked[0] ^= 0x01u8
+        let re_decoded = result.unwrap(wire.decode_record_batches(view rebaked, 1048576, false))
+        assert(re_decoded[0].base_offset != 100i64)
+
+        let mut bad_crc = clone(encoded)
+        bad_crc[21] ^= 0x80u8
+        if let Error(
+            wire.BadCrc,
+        ) = wire.decode_record_batches(view bad_crc, 1048576, false) {} else {
+            assert(false)
+        }
+    }
+
+    let mut raw_snappy_payload: Bytes = list.new()
+    let () = result
+        .unwrap(snappy.encode_into(
+        clone(b"hello snappy kafka raw fallback"),
+        mut raw_snappy_payload,
+    ))
+    let mut raw_snappy_out: Bytes = list.new()
+    let () = result
+        .unwrap(wire.decompress_payload(
+        wire.Snappy,
+        view raw_snappy_payload,
+        4096,
+        mut raw_snappy_out,
+    ))
+    assert(raw_snappy_out == b"hello snappy kafka raw fallback")
+
+    let mut zz: Bytes = list.new()
+    wire.put_zigzag32(mut zz, -1i32)
+    wire.put_zigzag32(mut zz, 0i32)
+    wire.put_zigzag32(mut zz, 1i32)
+    wire.put_zigzag32(mut zz, -2i32)
+    assert(zz == b"\x01\x00\x02\x03")
+
+    let mut compact: Bytes = list.new()
+    wire.put_compact_nullable_string(mut compact, None)
+    wire.put_compact_nullable_string(mut compact, Some(""))
+    wire.put_compact_nullable_string(mut compact, Some("a"))
+    assert(compact == b"\x00\x01\x02a")
+    let mut cpos = 0u64
+    assert(result.unwrap(wire.read_compact_nullable_string(view compact, mut cpos)) == None)
+    assert(result.unwrap(wire.read_compact_nullable_string(view compact, mut cpos)) == Some(""))
+    assert(result.unwrap(wire.read_compact_nullable_string(view compact, mut cpos)) == Some("a"))
+
+    let req = wire.encode_request_frame(wire.API_API_VERSIONS, 3i16, 99i32, "cid", true, b"\x01")
+    let mut rpos = 0u64
+    let flen = result.unwrap(wire.read_i32(view req, mut rpos))
+    assert(int.widen(int.truncate::[i32, u32](flen)) == list.len(req) - 4)
+    assert(result.unwrap(wire.read_i16(view req, mut rpos)) == wire.API_API_VERSIONS)
+    assert(result.unwrap(wire.read_i16(view req, mut rpos)) == 3i16)
+    assert(result.unwrap(wire.read_i32(view req, mut rpos)) == 99i32)
+    assert(result.unwrap(wire.read_string(view req, mut rpos)) == "cid")
+    assert(result.unwrap(wire.read_u8(view req, mut rpos)) == 0u8)
+}
+
+@test
+fn scram_rfc7677_transcript_and_secret_verification() {
+    let (mut st, cfirst) = wire.scram_client_first(wire.Scram256, "user", "rOprNGfwEbeRWgbNEkqO")
+    assert(cfirst == b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+
+    let server_first =
+        b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let cfinal = result
+        .unwrap(wire.scram_client_final_bytes(mut st, b"pencil", server_first, 4096u32, 100000u32))
+    assert(
+        cfinal
+            == b"c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=",
+    )
+
+    let server_final = b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+    let () = result.unwrap(wire.scram_verify_server_final(st, server_final))
+
+    let bad_server_final = b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G5="
+    assert(wire.scram_verify_server_final(st, bad_server_final) == Error(wire.BadServerSignature))
+
+    let sealed256 = result.unwrap(secret.seal(clone(b"pencil"), "mac"))
+    let (mut st_s256, _) = wire.scram_client_first(wire.Scram256, "user", "rOprNGfwEbeRWgbNEkqO")
+    let cfinal_sec = result
+        .unwrap(wire.scram_client_final_secret(
+        mut st_s256,
+        sealed256,
+        server_first,
+        4096u32,
+        100000u32,
+    ))
+    assert(cfinal_sec == cfinal)
+    let () = result.unwrap(wire.scram_verify_server_final(st_s256, server_final))
+
+    let sealed512 = result.unwrap(secret.seal(clone(b"s3cr3t-pass"), "mac"))
+    let (mut st_b512, _) = wire.scram_client_first(wire.Scram512, "alice=1,2", "nonce512")
+    let (mut st_s512, cfirst512) = wire.scram_client_first(wire.Scram512, "alice=1,2", "nonce512")
+    assert(cfirst512 == b"n,,n=alice=3D1=2C2,r=nonce512")
+    let sf512 = b"r=nonce512srv,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let cf_b512 = result
+        .unwrap(wire.scram_client_final_bytes(
+        mut st_b512,
+        b"s3cr3t-pass",
+        sf512,
+        4096u32,
+        100000u32,
+    ))
+    let cf_s512 = result
+        .unwrap(wire.scram_client_final_secret(mut st_s512, sealed512, sf512, 4096u32, 100000u32))
+    assert(cf_b512 == cf_s512)
+    let mut sv512 = "v="
+    std.base64.encode(mut sv512, st_b512.server_signature)
+    let () = result.unwrap(wire.scram_verify_server_final(st_s512, string.as_bytes(sv512)))
+
+    let (mut st_bad, _) = wire.scram_client_first(wire.Scram256, "u", "clientnonce")
+    assert(
+        wire.scram_client_final_bytes(
+            mut st_bad,
+            b"pw",
+            b"r=wrongnonce,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+            4096u32,
+            100000u32,
+        )
+            == Error(wire.NonceMismatch),
+    )
+    assert(
+        wire.scram_client_final_bytes(
+            mut st_bad,
+            b"pw",
+            b"r=clientnonceXYZ,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=10",
+            4096u32,
+            100000u32,
+        )
+            == Error(wire.IterationsOutOfBounds),
+    )
+
+    let plain = wire.sasl_plain_payload("bob", b"hunter2")
+    assert(plain == b"\x00bob\x00hunter2")
+}
+
+@test
+fn malformed_frame_and_avro_bounds() {
+    let mut p0 = 0u64
+    assert(wire.read_uvarint32(b"\x80\x80", mut p0) == Error(wire.Truncated))
+    let mut p1 = 0u64
+    assert(wire.read_uvarint32(b"\x80\x80\x80\x80\x10", mut p1) == Error(wire.BadVarint))
+    let mut p2 = 0u64
+    assert(
+        wire.read_uvarint64(b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x02", mut p2)
+            == Error(wire.BadVarint),
+    )
+
+    let mut bad_batch: Bytes = list.new()
+    wire.put_i64(mut bad_batch, 0i64)
+    wire.put_i32(mut bad_batch, 10i32)
+    if let Error(wire.BadFrame) = wire.decode_record_batches(view bad_batch, 4096, false) {} else {
+        assert(false)
+    }
+
+    let mut bad_magic: Bytes = std.list.filled(61, 0u8)
+    list.set_word_be(mut bad_magic, 8, 49u32)
+    bad_magic[16] = 1u8
+    if let Error(wire.BadMagic) = wire.decode_record_batches(view bad_magic, 4096, false) {} else {
+        assert(false)
+    }
+
+    let mut neg_rec: Bytes = list.new()
+    wire.put_zigzag32(mut neg_rec, -5i32)
+    let mut body: Bytes = list.new()
+    wire.put_i16(mut body, 0i16)
+    wire.put_i32(mut body, 0i32)
+    wire.put_i64(mut body, 0i64)
+    wire.put_i64(mut body, 0i64)
+    wire.put_i64(mut body, -1i64)
+    wire.put_i16(mut body, -1i16)
+    wire.put_i32(mut body, -1i32)
+    wire.put_i32(mut body, 1i32)
+    list.append(mut body, neg_rec)
+    let crc = crc32c.update(0u32, body)
+    let mut neg_batch: Bytes = list.new()
+    wire.put_i64(mut neg_batch, 0i64)
+    wire.put_i32(mut neg_batch, int.truncate::[u64, i32](9 + list.len(body)))
+    wire.put_i32(mut neg_batch, -1i32)
+    wire.put_i8(mut neg_batch, 2i8)
+    wire.put_u32(mut neg_batch, crc)
+    list.append(mut neg_batch, body)
+    if let Error(wire.BadFrame) = wire.decode_record_batches(view neg_batch, 4096, false) {} else {
+        assert(false)
+    }
+
+    let bomb_raw = std.list.filled(65536, 0x41u8)
+    let bomb_codecs: List[wire.Compression] = [wire.Gzip, wire.Snappy, wire.Lz4, wire.Zstd]
+    for ci in 0u64 .. list.len(bomb_codecs) {
+        let mut comp_bytes: Bytes = list.new()
+        let () = result
+            .unwrap(wire.compress_payload(bomb_codecs[ci], view bomb_raw, mut comp_bytes))
+        let mut sink: Bytes = list.new()
+        let res = wire.decompress_payload(bomb_codecs[ci], view comp_bytes, 1024, mut sink)
+        assert(res == Error(wire.OutputLimit))
+    }
+
+    let mut deep_json = string.new()
+    for _ in 0u32 .. 70 {
+        string.push(mut deep_json, "{\"type\":\"array\",\"items\":")
+    }
+    string.push(mut deep_json, "\"int\"")
+    for _ in 0u32 .. 70 {
+        string.push(mut deep_json, "}")
+    }
+    if let Error(avro.DepthLimit) = avro.parse_schema(view deep_json) {} else {
+        assert(false)
+    }
+
+    let arr_schema = avro.array_schema(avro.Int)
+    let mut huge_count: Bytes = list.new()
+    wire.put_zigzag64(mut huge_count, 100000000i64)
+    if let Error(
+        avro.Incompatible(_),
+    ) = avro.decode(arr_schema, arr_schema, view huge_count) {} else {
+        assert(false)
+    }
+    let mut trunc_count: Bytes = list.new()
+    wire.put_zigzag64(mut trunc_count, 5000i64)
+    if let Error(avro.Truncated) = avro.decode(arr_schema, arr_schema, view trunc_count) {} else {
+        assert(false)
+    }
+
+    let mut bad_utf8: Bytes = list.new()
+    wire.put_zigzag64(mut bad_utf8, 2i64)
+    list.push(mut bad_utf8, 0xffu8)
+    list.push(mut bad_utf8, 0xfeu8)
+    if let Error(avro.BadUtf8) = avro.decode(avro.String, avro.String, view bad_utf8) {} else {
+        assert(false)
+    }
+
+    assert(
+        avro.frame_decode(b"\x01\x00\x00\x00\x01")
+            == Error(avro.InvalidSchema("bad Confluent wire magic byte")),
+    )
+    assert(avro.frame_decode(b"\x00\x01\x02") == Error(avro.Truncated))
+}

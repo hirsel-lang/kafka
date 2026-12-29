@@ -1,0 +1,954 @@
+const MAX_COLLECTION_ITEMS: u64 = 1048576
+
+fn collect_named(s: Schema, mut env: Map[String, Schema], depth: u64) -> Result[(), AvroError] {
+    if depth > MAX_DEPTH {
+        return Error(DepthLimit)
+    }
+    match s {
+        Fixed(full, _) => {
+            if option.is_none(map.get(env, full)) {
+                map.insert(mut env, clone(full), clone(s))
+            }
+            Ok(())
+        },
+        Enum(full, _, _) => {
+            if option.is_none(map.get(env, full)) {
+                map.insert(mut env, clone(full), clone(s))
+            }
+            Ok(())
+        },
+        Record(full, _, fields) => {
+            if option.is_none(map.get(env, full)) {
+                map.insert(mut env, clone(full), clone(s))
+            }
+            for f in fields {
+                collect_named(f.schema, mut env, depth + 1)?
+            }
+            Ok(())
+        },
+        Array(item) => collect_named(box.unbox(clone(item)), mut env, depth + 1),
+        Map(val) => collect_named(box.unbox(clone(val)), mut env, depth + 1),
+        Union(branches) => {
+            for b in branches {
+                collect_named(b, mut env, depth + 1)?
+            }
+            Ok(())
+        },
+        Null | Boolean | Int | Long | Float | Double | Bytes | String | Named(..) => Ok(()),
+    }
+}
+
+fn resolve_schema(s: Schema, env: Map[String, Schema], depth: u64) -> Result[Schema, AvroError] {
+    if depth > MAX_DEPTH {
+        return Error(DepthLimit)
+    }
+    if let Named(full) = s {
+        match map.get(env, full) {
+            Some(target) => resolve_schema(clone(target), env, depth + 1),
+            None => Error(InvalidSchema("unresolved named type")),
+        }
+    } else {
+        Ok(clone(s))
+    }
+}
+
+fn write_uvarint64(mut out: Bytes, value: u64) {
+    let mut n = value
+    loop {
+        let low: u8 = int.truncate(n & 0x7f)
+        n >>= 7
+        if n == 0 {
+            list.push(mut out, low)
+            return
+        }
+        list.push(mut out, low | 0x80)
+    }
+}
+
+fn write_zigzag32(mut out: Bytes, v: i32) {
+    let uv: u32 = int.truncate(v)
+    let sign: u32 = int.truncate(v >> 31)
+    let zz: u32 = (uv << 1) ^ sign
+    write_uvarint64(mut out, int.widen(zz))
+}
+
+fn write_zigzag64(mut out: Bytes, v: i64) {
+    let uv: u64 = int.truncate(v)
+    let sign: u64 = int.truncate(v >> 63)
+    let zz: u64 = (uv << 1) ^ sign
+    write_uvarint64(mut out, zz)
+}
+
+fn read_zigzag32(data: View[Bytes], mut pos: u64) -> Result[i32, AvroError] {
+    let end = list.len(data)
+    let mut acc = 0u32
+    let mut shift = 0u32
+    loop {
+        if pos >= end {
+            return Error(Truncated)
+        }
+        let b = data[pos]
+        pos += 1
+        if shift == 28 && b > 0x0f {
+            return Error(BadVarint)
+        }
+        acc |= int.widen(b & 0x7f) << shift
+        if (b & 0x80) == 0 {
+            let signed_u: u32 = (acc >> 1) ^ int.wrapping_sub(0u32, acc & 1)
+            return Ok(int.truncate(signed_u))
+        }
+        shift += 7
+    }
+}
+
+fn read_zigzag64(data: View[Bytes], mut pos: u64) -> Result[i64, AvroError] {
+    let end = list.len(data)
+    let mut acc = 0u64
+    let mut shift = 0u64
+    loop {
+        if pos >= end {
+            return Error(Truncated)
+        }
+        let b = data[pos]
+        pos += 1
+        if shift == 63 && b > 0x01 {
+            return Error(BadVarint)
+        }
+        acc |= int.widen(b & 0x7f) << shift
+        if (b & 0x80) == 0 {
+            let signed_u: u64 = (acc >> 1) ^ int.wrapping_sub(0u64, acc & 1)
+            return Ok(int.truncate(signed_u))
+        }
+        shift += 7
+    }
+}
+
+fn encode_value(
+    s: Schema,
+    v: Value,
+    env: Map[String, Schema],
+    mut out: Bytes,
+    depth: u64,
+) -> Result[(), AvroError] {
+    if depth > MAX_DEPTH {
+        return Error(DepthLimit)
+    }
+    let resolved = resolve_schema(s, env, 0)?
+    match resolved {
+        Null => if let VNull = v {
+            Ok(())
+        } else {
+            Error(Incompatible("expected VNull"))
+        },
+        Boolean => if let VBool(b) = v {
+            list.push(
+                mut out,
+                if b {
+                    1u8
+                } else {
+                    0u8
+                },
+            )
+            Ok(())
+        } else {
+            Error(Incompatible("expected VBool"))
+        },
+        Int => if let VInt(n) = v {
+            write_zigzag32(mut out, n)
+            Ok(())
+        } else {
+            Error(Incompatible("expected VInt"))
+        },
+        Long => if let VLong(n) = v {
+            write_zigzag64(mut out, n)
+            Ok(())
+        } else {
+            Error(Incompatible("expected VLong"))
+        },
+        Float => if let VFloat(x) = v {
+            list.put_word_le(mut out, float.to_bits32(x))
+            Ok(())
+        } else {
+            Error(Incompatible("expected VFloat"))
+        },
+        Double => if let VDouble(x) = v {
+            list.put_word_le(mut out, float.to_bits64(x))
+            Ok(())
+        } else {
+            Error(Incompatible("expected VDouble"))
+        },
+        Bytes => if let VBytes(b) = v {
+            let n = list.len(b)
+            if n > 0x7fffffffffffffffu64 {
+                return Error(BadVarint)
+            }
+            write_zigzag64(mut out, int.truncate(n))
+            list.append(mut out, b)
+            Ok(())
+        } else {
+            Error(Incompatible("expected VBytes"))
+        },
+        String => if let VString(text) = v {
+            let b = string.as_bytes(text)
+            let n = list.len(b)
+            if n > 0x7fffffffffffffffu64 {
+                return Error(BadVarint)
+            }
+            write_zigzag64(mut out, int.truncate(n))
+            list.append(mut out, b)
+            Ok(())
+        } else {
+            Error(Incompatible("expected VString"))
+        },
+        Fixed(_, size) => if let VBytes(b) = v {
+            if list.len(b) != int.widen(size) {
+                return Error(Incompatible("fixed byte length mismatch"))
+            }
+            list.append(mut out, b)
+            Ok(())
+        } else {
+            Error(Incompatible("expected VBytes for Fixed"))
+        },
+        Enum(_, symbols, _) => if let VString(sym) = v {
+            let mut found = false
+            let mut idx = 0i32
+            for i in 0u64 .. list.len(symbols) {
+                if symbols[i] == sym {
+                    idx = int.truncate(i)
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return Error(Incompatible("unknown enum symbol"))
+            }
+            write_zigzag32(mut out, idx)
+            Ok(())
+        } else {
+            Error(Incompatible("expected VString for Enum"))
+        },
+        Array(item_schema) => if let VArray(items) = v {
+            let item_s = box.unbox(clone(item_schema))
+            let n = list.len(items)
+            if n > 0 {
+                write_zigzag64(mut out, int.truncate(n))
+                for item in items {
+                    encode_value(clone(item_s), item, env, mut out, depth + 1)?
+                }
+            }
+            write_zigzag64(mut out, 0i64)
+            Ok(())
+        } else {
+            Error(Incompatible("expected VArray"))
+        },
+        Map(val_schema) => if let VMap(entries) = v {
+            let val_s = box.unbox(clone(val_schema))
+            let n = list.len(entries)
+            if n > 0 {
+                write_zigzag64(mut out, int.truncate(n))
+                for (k, val) in entries {
+                    let kb = string.as_bytes(k)
+                    write_zigzag64(mut out, int.truncate(list.len(kb)))
+                    list.append(mut out, kb)
+                    encode_value(clone(val_s), val, env, mut out, depth + 1)?
+                }
+            }
+            write_zigzag64(mut out, 0i64)
+            Ok(())
+        } else {
+            Error(Incompatible("expected VMap"))
+        },
+        Union(branches) => if let VUnion(idx, inner) = v {
+            let i: u64 = int.widen(idx)
+            if i >= list.len(branches) {
+                return Error(BadUnionIndex(idx))
+            }
+            write_zigzag64(mut out, int.truncate(i))
+            encode_value(clone(branches[i]), box.unbox(clone(inner)), env, mut out, depth + 1)
+        } else {
+            Error(Incompatible("expected VUnion"))
+        },
+        Record(_, _, fields) => if let VRecord(vals) = v {
+            if list.len(vals) != list.len(fields) {
+                return Error(Incompatible("record field count mismatch"))
+            }
+            for i in 0u64 .. list.len(fields) {
+                encode_value(clone(fields[i].schema), vals[i], env, mut out, depth + 1)?
+            }
+            Ok(())
+        } else {
+            Error(Incompatible("expected VRecord"))
+        },
+        Named(_) => Error(InvalidSchema("unresolved named type")),
+    }
+}
+
+pub fn encode(s: Schema, v: Value, mut out: Bytes) -> Result[(), AvroError] {
+    let start = list.len(out)
+    let mut env: Map[String, Schema] = map.new()
+    if let Error(e) = collect_named(clone(s), mut env, 0) {
+        list.truncate(mut out, start)
+        return Error(e)
+    }
+    if let Error(e) = encode_value(s, v, env, mut out, 0) {
+        list.truncate(mut out, start)
+        return Error(e)
+    }
+    Ok(())
+}
+
+fn read_bytes_slice(data: View[Bytes], mut pos: u64) -> Result[Bytes, AvroError] {
+    let n = read_zigzag64(data, mut pos)?
+    if n < 0 {
+        return Error(BadVarint)
+    }
+    let len: u64 = int.truncate(n)
+    if len > list.len(data) - pos {
+        return Error(Truncated)
+    }
+    let out = clone(list.slice(data, pos, pos + len))
+    pos += len
+    Ok(take out)
+}
+
+fn read_string_val(data: View[Bytes], mut pos: u64) -> Result[String, AvroError] {
+    let raw = read_bytes_slice(data, mut pos)?
+    if let Error(_) = std.utf8.validate(raw) {
+        return Error(BadUtf8)
+    }
+    match string.from_utf8(take raw) {
+        Ok(s) => Ok(take s),
+        Error(_) => Error(BadUtf8),
+    }
+}
+
+fn skip_avro(
+    s: Schema,
+    env: Map[String, Schema],
+    data: View[Bytes],
+    mut pos: u64,
+    depth: u64,
+) -> Result[(), AvroError] {
+    if depth > MAX_DEPTH {
+        return Error(DepthLimit)
+    }
+    let resolved = resolve_schema(s, env, 0)?
+    let end = list.len(data)
+    match resolved {
+        Null => Ok(()),
+        Boolean => {
+            if pos >= end {
+                return Error(Truncated)
+            }
+            if data[pos] > 1 {
+                return Error(Incompatible("invalid boolean byte"))
+            }
+            pos += 1
+            Ok(())
+        },
+        Int => {
+            let _ = read_zigzag32(data, mut pos)?
+            Ok(())
+        },
+        Long => {
+            let _ = read_zigzag64(data, mut pos)?
+            Ok(())
+        },
+        Float => {
+            if end - pos < 4 {
+                return Error(Truncated)
+            }
+            pos += 4
+            Ok(())
+        },
+        Double => {
+            if end - pos < 8 {
+                return Error(Truncated)
+            }
+            pos += 8
+            Ok(())
+        },
+        Bytes | String => {
+            let n = read_zigzag64(data, mut pos)?
+            if n < 0 {
+                return Error(BadVarint)
+            }
+            let len: u64 = int.truncate(n)
+            if len > end - pos {
+                return Error(Truncated)
+            }
+            pos += len
+            Ok(())
+        },
+        Fixed(_, size) => {
+            let len: u64 = int.widen(size)
+            if len > end - pos {
+                return Error(Truncated)
+            }
+            pos += len
+            Ok(())
+        },
+        Enum(_, symbols, _) => {
+            let idx = read_zigzag32(data, mut pos)?
+            if idx < 0 || int.widen(int.truncate::[i32, u32](idx)) >= list.len(symbols) {
+                return Error(Incompatible("enum index out of range"))
+            }
+            Ok(())
+        },
+        Array(item_schema) => {
+            let item_s = box.unbox(clone(item_schema))
+            let mut total = 0u64
+            loop {
+                let count = read_zigzag64(data, mut pos)?
+                if count == 0 {
+                    return Ok(())
+                }
+                if count < 0 {
+                    if count == int.I64_MIN {
+                        return Error(BadVarint)
+                    }
+                    let byte_size = read_zigzag64(data, mut pos)?
+                    if byte_size < 0 {
+                        return Error(BadVarint)
+                    }
+                    let skip_n: u64 = int.truncate(byte_size)
+                    if skip_n > end - pos {
+                        return Error(Truncated)
+                    }
+                    pos += skip_n
+                } else {
+                    let n: u64 = int.truncate(count)
+                    if n > MAX_COLLECTION_ITEMS - total {
+                        return Error(Incompatible("array item bound exceeded"))
+                    }
+                    total += n
+                    for _ in 0u64 .. n {
+                        skip_avro(clone(item_s), env, data, mut pos, depth + 1)?
+                    }
+                }
+            }
+        },
+        Map(val_schema) => {
+            let val_s = box.unbox(clone(val_schema))
+            let mut total = 0u64
+            loop {
+                let count = read_zigzag64(data, mut pos)?
+                if count == 0 {
+                    return Ok(())
+                }
+                if count < 0 {
+                    if count == int.I64_MIN {
+                        return Error(BadVarint)
+                    }
+                    let byte_size = read_zigzag64(data, mut pos)?
+                    if byte_size < 0 {
+                        return Error(BadVarint)
+                    }
+                    let skip_n: u64 = int.truncate(byte_size)
+                    if skip_n > end - pos {
+                        return Error(Truncated)
+                    }
+                    pos += skip_n
+                } else {
+                    let n: u64 = int.truncate(count)
+                    if n > MAX_COLLECTION_ITEMS - total {
+                        return Error(Incompatible("map item bound exceeded"))
+                    }
+                    total += n
+                    for _ in 0u64 .. n {
+                        let klen = read_zigzag64(data, mut pos)?
+                        if klen < 0 {
+                            return Error(BadVarint)
+                        }
+                        let kl: u64 = int.truncate(klen)
+                        if kl > end - pos {
+                            return Error(Truncated)
+                        }
+                        pos += kl
+                        skip_avro(clone(val_s), env, data, mut pos, depth + 1)?
+                    }
+                }
+            }
+        },
+        Union(branches) => {
+            let idx = read_zigzag64(data, mut pos)?
+            if idx < 0 || int.truncate::[i64, u64](idx) >= list.len(branches) {
+                return Error(BadUnionIndex(int.truncate(idx)))
+            }
+            let bi: u64 = int.truncate(idx)
+            skip_avro(clone(branches[bi]), env, data, mut pos, depth + 1)
+        },
+        Record(_, _, fields) => {
+            for f in fields {
+                skip_avro(clone(f.schema), env, data, mut pos, depth + 1)?
+            }
+            Ok(())
+        },
+        Named(_) => Error(InvalidSchema("unresolved named type")),
+    }
+}
+
+fn name_matches(
+    writer_name: String,
+    reader_name: String,
+    reader_aliases: List[String],
+) -> bool noalloc {
+    if writer_name == reader_name {
+        return true
+    }
+    for a in reader_aliases {
+        if a == writer_name {
+            return true
+        }
+    }
+    false
+}
+
+fn branch_match_score(
+    w: Schema,
+    r: Schema,
+    w_env: Map[String, Schema],
+    r_env: Map[String, Schema],
+) -> u8 {
+    let Ok(wr) = resolve_schema(w, w_env, 0) else {
+        return 0
+    }
+    let Ok(rr) = resolve_schema(r, r_env, 0) else {
+        return 0
+    }
+    match wr {
+        Null => if let Null = rr {
+            2
+        } else {
+            0
+        },
+        Boolean => if let Boolean = rr {
+            2
+        } else {
+            0
+        },
+        Int => if let Int = rr {
+            2
+        } else if let Long = rr {
+            1
+        } else if let Float = rr {
+            1
+        } else if let Double = rr {
+            1
+        } else {
+            0
+        },
+        Long => if let Long = rr {
+            2
+        } else if let Float = rr {
+            1
+        } else if let Double = rr {
+            1
+        } else {
+            0
+        },
+        Float => if let Float = rr {
+            2
+        } else if let Double = rr {
+            1
+        } else {
+            0
+        },
+        Double => if let Double = rr {
+            2
+        } else {
+            0
+        },
+        Bytes => if let Bytes = rr {
+            2
+        } else if let String = rr {
+            1
+        } else {
+            0
+        },
+        String => if let String = rr {
+            2
+        } else if let Bytes = rr {
+            1
+        } else {
+            0
+        },
+        Array(_) => if let Array(_) = rr {
+            2
+        } else {
+            0
+        },
+        Map(_) => if let Map(_) = rr {
+            2
+        } else {
+            0
+        },
+        Fixed(wn, ws) => if let Fixed(rn, rs) = rr {
+            if wn == rn && ws == rs {
+                2
+            } else {
+                0
+            }
+        } else {
+            0
+        },
+        Enum(wn, _, _) => if let Enum(rn, _, _) = rr {
+            if wn == rn {
+                2
+            } else {
+                0
+            }
+        } else {
+            0
+        },
+        Record(wn, _, _) => if let Record(rn, raliases, _) = rr {
+            if name_matches(wn, rn, raliases) {
+                2
+            } else {
+                0
+            }
+        } else {
+            0
+        },
+        Union(_) | Named(_) => 0,
+    }
+}
+
+fn select_reader_branch(
+    w: Schema,
+    branches: List[Schema],
+    w_env: Map[String, Schema],
+    r_env: Map[String, Schema],
+) -> Option[u64] {
+    let mut promo: Option[u64] = None
+    for i in 0u64 .. list.len(branches) {
+        let score = branch_match_score(clone(w), clone(branches[i]), w_env, r_env)
+        if score == 2 {
+            return Some(i)
+        }
+        if score == 1 && option.is_none(promo) {
+            promo = Some(i)
+        }
+    }
+    promo
+}
+
+fn decode_value(
+    writer: Schema,
+    reader: Schema,
+    w_env: Map[String, Schema],
+    r_env: Map[String, Schema],
+    data: View[Bytes],
+    mut pos: u64,
+    depth: u64,
+) -> Result[Value, AvroError] {
+    if depth > MAX_DEPTH {
+        return Error(DepthLimit)
+    }
+    let w = resolve_schema(writer, w_env, 0)?
+    let r = resolve_schema(reader, r_env, 0)?
+    if let Union(w_branches) = w {
+        let raw_idx = read_zigzag64(data, mut pos)?
+        if raw_idx < 0 || int.truncate::[i64, u64](raw_idx) >= list.len(w_branches) {
+            return Error(BadUnionIndex(int.truncate(raw_idx)))
+        }
+        let wi: u64 = int.truncate(raw_idx)
+        return decode_value(clone(w_branches[wi]), r, w_env, r_env, data, mut pos, depth + 1)
+    }
+    if let Union(r_branches) = r {
+        let Some(ri) = select_reader_branch(clone(w), r_branches, w_env, r_env) else {
+            return Error(Incompatible("no matching branch in reader union"))
+        }
+        let inner = decode_value(w, clone(r_branches[ri]), w_env, r_env, data, mut pos, depth + 1)?
+        return Ok(VUnion(int.truncate(ri), box.new(take inner)))
+    }
+    let end = list.len(data)
+    match w {
+        Null => if let Null = r {
+            Ok(VNull)
+        } else {
+            Error(Incompatible("expected Null reader"))
+        },
+        Boolean => if let Boolean = r {
+            if pos >= end {
+                return Error(Truncated)
+            }
+            let b = data[pos]
+            pos += 1
+            if b == 0 {
+                Ok(VBool(false))
+            } else if b == 1 {
+                Ok(VBool(true))
+            } else {
+                Error(Incompatible("invalid boolean byte"))
+            }
+        } else {
+            Error(Incompatible("expected Boolean reader"))
+        },
+        Int => {
+            let v = read_zigzag32(data, mut pos)?
+            if let Int = r {
+                Ok(VInt(v))
+            } else if let Long = r {
+                Ok(VLong(int.widen(v)))
+            } else if let Float = r {
+                Ok(VFloat(float.narrow(float.from_int(int.widen::[i32, i64](v)))))
+            } else if let Double = r {
+                Ok(VDouble(float.from_int(int.widen::[i32, i64](v))))
+            } else {
+                Error(Incompatible("incompatible reader for Int"))
+            }
+        },
+        Long => {
+            let v = read_zigzag64(data, mut pos)?
+            if let Long = r {
+                Ok(VLong(v))
+            } else if let Float = r {
+                Ok(VFloat(float.narrow(float.from_int(v))))
+            } else if let Double = r {
+                Ok(VDouble(float.from_int(v)))
+            } else {
+                Error(Incompatible("incompatible reader for Long"))
+            }
+        },
+        Float => {
+            if end - pos < 4 {
+                return Error(Truncated)
+            }
+            let bits: u32 = list.word_le(data, pos)
+            pos += 4
+            let f = float.from_bits32(bits)
+            if let Float = r {
+                Ok(VFloat(f))
+            } else if let Double = r {
+                Ok(VDouble(float.widen(f)))
+            } else {
+                Error(Incompatible("incompatible reader for Float"))
+            }
+        },
+        Double => if let Double = r {
+            if end - pos < 8 {
+                return Error(Truncated)
+            }
+            let bits: u64 = list.word_le(data, pos)
+            pos += 8
+            Ok(VDouble(float.from_bits64(bits)))
+        } else {
+            Error(Incompatible("expected Double reader"))
+        },
+        Bytes => if let Bytes = r {
+            Ok(VBytes(read_bytes_slice(data, mut pos)?))
+        } else if let String = r {
+            Ok(VString(read_string_val(data, mut pos)?))
+        } else {
+            Error(Incompatible("incompatible reader for Bytes"))
+        },
+        String => if let String = r {
+            Ok(VString(read_string_val(data, mut pos)?))
+        } else if let Bytes = r {
+            let s = read_string_val(data, mut pos)?
+            Ok(VBytes(string.into_bytes(take s)))
+        } else {
+            Error(Incompatible("incompatible reader for String"))
+        },
+        Fixed(wn, ws) => if let Fixed(rn, rs) = r {
+            if wn != rn || ws != rs {
+                return Error(Incompatible("fixed schema mismatch"))
+            }
+            let len: u64 = int.widen(ws)
+            if len > end - pos {
+                return Error(Truncated)
+            }
+            let out = clone(list.slice(data, pos, pos + len))
+            pos += len
+            Ok(VBytes(take out))
+        } else {
+            Error(Incompatible("expected Fixed reader"))
+        },
+        Enum(wn, wsyms, _) => if let Enum(rn, rsyms, rdef) = r {
+            if wn != rn {
+                return Error(Incompatible("enum name mismatch"))
+            }
+            let raw_idx = read_zigzag32(data, mut pos)?
+            if raw_idx < 0 {
+                return Error(Incompatible("negative enum index"))
+            }
+            let idx: u64 = int.widen(int.truncate::[i32, u32](raw_idx))
+            if idx >= list.len(wsyms) {
+                return Error(Incompatible("enum index out of range"))
+            }
+            let sym = clone(wsyms[idx])
+            for rs in rsyms {
+                if rs == sym {
+                    return Ok(VString(take sym))
+                }
+            }
+            match rdef {
+                Some(def_sym) => Ok(VString(clone(def_sym))),
+                None => Error(Incompatible("writer enum symbol missing in reader")),
+            }
+        } else {
+            Error(Incompatible("expected Enum reader"))
+        },
+        Array(w_item) => if let Array(r_item) = r {
+            let wi_s = box.unbox(clone(w_item))
+            let ri_s = box.unbox(clone(r_item))
+            let mut out: List[Value] = list.new()
+            loop {
+                let raw_count = read_zigzag64(data, mut pos)?
+                if raw_count == 0 {
+                    return Ok(VArray(take out))
+                }
+                let count: u64 = if raw_count < 0 {
+                    if raw_count == int.I64_MIN {
+                        return Error(BadVarint)
+                    }
+                    let byte_size = read_zigzag64(data, mut pos)?
+                    if byte_size < 0 || int.truncate::[i64, u64](byte_size) > end - pos {
+                        return Error(Truncated)
+                    }
+                    int.truncate(-raw_count)
+                } else {
+                    int.truncate(raw_count)
+                }
+                if count > MAX_COLLECTION_ITEMS - list.len(out) {
+                    return Error(Incompatible("array item bound exceeded"))
+                }
+                for _ in 0u64 .. count {
+                    let elem = decode_value(
+                        clone(wi_s),
+                        clone(ri_s),
+                        w_env,
+                        r_env,
+                        data,
+                        mut pos,
+                        depth + 1,
+                    )?
+                    list.push(mut out, take elem)
+                }
+            }
+        } else {
+            Error(Incompatible("expected Array reader"))
+        },
+        Map(w_val) => if let Map(r_val) = r {
+            let wv_s = box.unbox(clone(w_val))
+            let rv_s = box.unbox(clone(r_val))
+            let mut out: List[(String, Value)] = list.new()
+            loop {
+                let raw_count = read_zigzag64(data, mut pos)?
+                if raw_count == 0 {
+                    return Ok(VMap(take out))
+                }
+                let count: u64 = if raw_count < 0 {
+                    if raw_count == int.I64_MIN {
+                        return Error(BadVarint)
+                    }
+                    let byte_size = read_zigzag64(data, mut pos)?
+                    if byte_size < 0 || int.truncate::[i64, u64](byte_size) > end - pos {
+                        return Error(Truncated)
+                    }
+                    int.truncate(-raw_count)
+                } else {
+                    int.truncate(raw_count)
+                }
+                if count > MAX_COLLECTION_ITEMS - list.len(out) {
+                    return Error(Incompatible("map item bound exceeded"))
+                }
+                for _ in 0u64 .. count {
+                    let key = read_string_val(data, mut pos)?
+                    let val = decode_value(
+                        clone(wv_s),
+                        clone(rv_s),
+                        w_env,
+                        r_env,
+                        data,
+                        mut pos,
+                        depth + 1,
+                    )?
+                    list.push(mut out, (take key, take val))
+                }
+            }
+        } else {
+            Error(Incompatible("expected Map reader"))
+        },
+        Record(wn, _, wfields) => if let Record(rn, raliases, rfields) = r {
+            if !name_matches(wn, rn, raliases) {
+                return Error(Incompatible("record name mismatch"))
+            }
+            let rcount = list.len(rfields)
+            let mut slots: List[Option[Value]] = list.with_capacity(rcount)
+            for _ in 0u64 .. rcount {
+                list.push(mut slots, None)
+            }
+            for wf in wfields {
+                let mut matched: Option[u64] = None
+                for ri in 0u64 .. rcount {
+                    if name_matches(wf.name, rfields[ri].name, rfields[ri].aliases) {
+                        matched = Some(ri)
+                        break
+                    }
+                }
+                match matched {
+                    Some(ri) => {
+                        let val = decode_value(
+                            clone(wf.schema),
+                            clone(rfields[ri].schema),
+                            w_env,
+                            r_env,
+                            data,
+                            mut pos,
+                            depth + 1,
+                        )?
+                        slots[ri] = Some(take val)
+                    },
+                    None => skip_avro(clone(wf.schema), w_env, data, mut pos, depth + 1)?,
+                }
+            }
+            let mut out: List[Value] = list.with_capacity(rcount)
+            for ri in 0u64 .. rcount {
+                match slots[ri] {
+                    Some(v) => list.push(mut out, clone(v)),
+                    None => match rfields[ri].default {
+                        Some(d) => list.push(mut out, clone(d)),
+                        None => return Error(Incompatible("missing required reader field")),
+                    },
+                }
+            }
+            Ok(VRecord(take out))
+        } else {
+            Error(Incompatible("expected Record reader"))
+        },
+        Union(_) | Named(_) => Error(InvalidSchema("unresolved schema")),
+    }
+}
+
+pub fn decode(writer: Schema, reader: Schema, data: View[Bytes]) -> Result[Value, AvroError] {
+    let mut w_env: Map[String, Schema] = map.new()
+    collect_named(clone(writer), mut w_env, 0)?
+    let mut r_env: Map[String, Schema] = map.new()
+    collect_named(clone(reader), mut r_env, 0)?
+    let mut pos = 0u64
+    decode_value(writer, reader, w_env, r_env, data, mut pos, 0)
+}
+
+pub fn frame_encode(schema_id: u32, s: Schema, v: Value, mut out: Bytes) -> Result[(), AvroError] {
+    let start = list.len(out)
+    list.push(mut out, 0u8)
+    list.put_word_be(mut out, schema_id)
+    if let Error(e) = encode(s, v, mut out) {
+        list.truncate(mut out, start)
+        return Error(e)
+    }
+    Ok(())
+}
+
+pub fn frame_decode(data: View[Bytes]) -> Result[(u32, View[Bytes]), AvroError] in data {
+    if list.len(data) < 5 {
+        return Error(Truncated)
+    }
+    if data[0] != 0u8 {
+        return Error(InvalidSchema("bad Confluent wire magic byte"))
+    }
+    let schema_id: u32 = list.word_be(data, 1)
+    Ok((schema_id, list.slice(data, 5, list.len(data))))
+}

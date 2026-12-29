@@ -1,0 +1,1583 @@
+pub type Compression: key = None | Gzip | Snappy | Lz4 | Zstd
+
+pub type Acks: key = AcksNone | AcksLeader | AcksAll
+
+pub type TlsConfig {
+    trust: Trust,
+    server_name: Option[String],
+    alpn: List[String]
+}
+
+pub type Sasl =
+    Plain(String, Bytes)
+    | ScramSha256(String, Secret[Bytes])
+    | ScramSha512(String, Secret[Bytes])
+
+pub type KafkaError =
+    Protocol(i16)
+    | Net(NetError)
+    | Wire(wire.WireError)
+    | AuthFailed
+    | CorruptedBatch
+    | UnsupportedApi(i16)
+    | UnknownTopicOrPartition
+    | NotLeader
+    | MessageTooLarge
+    | Cancelled
+    | Capacity(Capacity)
+    | BadConfig(String)
+
+pub type ClientConfig {
+    seeds: List[String],
+    client_id: String,
+    tls: Option[TlsConfig],
+    sasl: Option[Sasl],
+    max_in_flight: u32,
+    request_timeout_ms: u32
+}
+
+pub type Record {
+    topic: String,
+    partition: Option[i32],
+    key: Option[Bytes],
+    value: Option[Bytes],
+    headers: List[(String, Option[Bytes])],
+    timestamp_ms: i64
+}
+
+pub type ProduceAck {
+    topic: String,
+    partition: i32,
+    base_offset: i64,
+    timestamp_ms: i64
+}
+
+pub type FetchRecord {
+    topic: String,
+    partition: i32,
+    offset: i64,
+    timestamp_ms: i64,
+    key: Option[Bytes],
+    value: Option[Bytes],
+    headers: List[(String, Option[Bytes])]
+}
+
+type BrokerEndpoint {
+    node_id: i32,
+    host: String,
+    port: u16
+}
+
+type PartitionLeader {
+    node_id: i32,
+    leader_epoch: i32
+}
+
+resource type BrokerConn {
+    node_id: i32,
+    endpoint: String,
+    rx: ReadHalf,
+    tx: WriteHalf,
+    apis: List[wire.ApiVersionRange]
+}
+
+pub opaque resource type Client {
+    net: Net,
+    clock: Clock,
+    rand: Random,
+    cfg: ClientConfig,
+    brokers: List[BrokerEndpoint],
+    conns: List[BrokerConn],
+    leaders: Map[String, PartitionLeader],
+    coordinators: Map[String, i32],
+    producer_id: i64,
+    producer_epoch: i16,
+    sequences: Map[String, i32],
+    next_corr_id: i32
+}
+
+fn to_wire_compression(c: Compression) -> wire.Compression noalloc {
+    match c {
+        None => wire.None,
+        Gzip => wire.Gzip,
+        Snappy => wire.Snappy,
+        Lz4 => wire.Lz4,
+        Zstd => wire.Zstd,
+    }
+}
+
+fn acks_code(a: Acks) -> i16 noalloc {
+    match a {
+        AcksNone => 0i16,
+        AcksLeader => 1i16,
+        AcksAll => -1i16,
+    }
+}
+
+fn map_wire_error(e: wire.WireError) -> KafkaError noalloc {
+    match e {
+        wire.BadCrc | wire.BadMagic | wire.CompressionFailed => CorruptedBatch,
+        wire.FrameTooLarge | wire.OutputLimit => MessageTooLarge,
+        wire.Truncated
+            | wire.BadVarint
+            | wire.BadUtf8
+            | wire.UnsupportedCompression(_)
+            | wire.BadFrame => Wire(e),
+    }
+}
+
+fn map_net_error(e: NetError) -> KafkaError noalloc {
+    if let Aborted = e {
+        Cancelled
+    } else {
+        Net(e)
+    }
+}
+
+fn map_protocol_error(code: i16) -> KafkaError noalloc {
+    if code == wire.ERR_UNKNOWN_TOPIC_OR_PARTITION {
+        UnknownTopicOrPartition
+    } else if code == wire.ERR_NOT_LEADER_OR_FOLLOWER {
+        NotLeader
+    } else if code == wire.ERR_MESSAGE_TOO_LARGE {
+        MessageTooLarge
+    } else if code == wire.ERR_SASL_AUTHENTICATION_FAILED {
+        AuthFailed
+    } else {
+        Protocol(code)
+    }
+}
+
+fn partition_key(topic: String, partition: i32) -> String {
+    "\(topic)\u{0000}\(partition)"
+}
+
+fn split_host_port(endpoint: String) -> Result[(String, u16), KafkaError] {
+    let b = string.as_bytes(endpoint)
+    let n = list.len(b)
+    if n == 0 {
+        return Error(BadConfig("empty broker endpoint"))
+    }
+    if b[0] == b'[' {
+        let mut close_idx = 0u64
+        let mut found = false
+        for i in 1u64 .. n {
+            if b[i] == b']' {
+                close_idx = i
+                found = true
+                break
+            }
+        }
+        if !found || close_idx + 2 >= n || b[close_idx + 1] != b':' {
+            return Error(BadConfig("invalid IPv6 broker endpoint"))
+        }
+        let Ok(host) = string.from_utf8(clone(list.slice(b, 1, close_idx))) else {
+            return Error(BadConfig("invalid UTF-8 in host"))
+        }
+        let Ok(port_s) = string.from_utf8(clone(list.slice(b, close_idx + 2, n))) else {
+            return Error(BadConfig("invalid UTF-8 in port"))
+        }
+        let Ok(port) = int.parse::[u16](port_s) else {
+            return Error(BadConfig("invalid broker port"))
+        }
+        return Ok((take host, port))
+    }
+    let mut colon = 0u64
+    let mut has_colon = false
+    for i in 0u64 .. n {
+        if b[i] == b':' {
+            colon = i
+            has_colon = true
+        }
+    }
+    if !has_colon || colon == 0 || colon + 1 >= n {
+        return Error(BadConfig("broker endpoint must be host:port"))
+    }
+    let Ok(host) = string.from_utf8(clone(list.slice(b, 0, colon))) else {
+        return Error(BadConfig("invalid UTF-8 in host"))
+    }
+    let Ok(port_s) = string.from_utf8(clone(list.slice(b, colon + 1, n))) else {
+        return Error(BadConfig("invalid UTF-8 in port"))
+    }
+    let Ok(port) = int.parse::[u16](port_s) else {
+        return Error(BadConfig("invalid broker port"))
+    }
+    Ok((take host, port))
+}
+
+fn resolve_endpoint(
+    net: Net,
+    endpoint: String,
+    until: Until,
+) -> Result[(Addr, String), KafkaError] waits {
+    let (host_name, port) = split_host_port(endpoint)?
+    if let Ok(addr) = std.net.parse_addr(endpoint) {
+        return Ok((addr, take host_name))
+    }
+    let mut ips: List[Ip] = list.new()
+    match std.net.lookup(net, mut ips, clone(host_name), until) {
+        Ok(()) => {
+            if list.len(ips) == 0 {
+                return Error(Net(Unreachable))
+            }
+            Ok((Addr(ip: ips[0], port: port), take host_name))
+        },
+        Error(std.net.Network(e)) => Error(map_net_error(e)),
+        Error(std.net.NoAddress) => Error(Net(Unreachable)),
+    }
+}
+
+fn pick_version(
+    apis: View[List[wire.ApiVersionRange]],
+    api_key: i16,
+    client_min: i16,
+    client_max: i16,
+) -> Result[i16, KafkaError] noalloc {
+    for i in 0u64 .. list.len(apis) {
+        if apis[i].api_key == api_key {
+            let lo = if apis[i].min_version > client_min {
+                apis[i].min_version
+            } else {
+                client_min
+            }
+            let hi = if apis[i].max_version < client_max {
+                apis[i].max_version
+            } else {
+                client_max
+            }
+            if lo <= hi {
+                return Ok(hi)
+            }
+            return Error(UnsupportedApi(api_key))
+        }
+    }
+    Error(UnsupportedApi(api_key))
+}
+
+fn send_frame(
+    mut tx: WriteHalf,
+    api_key: i16,
+    api_version: i16,
+    corr_id: i32,
+    client_id: String,
+    req_flex: bool,
+    body: View[Bytes],
+    until: Until,
+) -> Result[(), KafkaError] waits {
+    let frame = wire.encode_request_frame(api_key, api_version, corr_id, client_id, req_flex, body)
+    match std.net.send_all(mut tx, frame, b"", until) {
+        Ok(()) => Ok(()),
+        Error(se) => match se.cause {
+            std.net.Network(e) => Error(map_net_error(e)),
+            std.net.ShortWrite => Error(Net(Reset)),
+        },
+    }
+}
+
+fn recv_frame(
+    mut rx: ReadHalf,
+    expected_corr_id: i32,
+    resp_flex: bool,
+    until: Until,
+) -> Result[(Bytes, u64), KafkaError] waits {
+    let mut len_buf: Bytes = list.with_capacity(4)
+    match std.net.read_exact_to(mut rx, mut len_buf, 4, until) {
+        Ok(std.net.Complete) => {},
+        Ok(std.net.EmptyEof | std.net.ShortEof) => return Error(Net(Reset)),
+        Error(e) => return Error(map_net_error(e)),
+    }
+    let mut lpos = 0u64
+    let frame_len = match wire.read_i32(view len_buf, mut lpos) {
+        Ok(v) => v,
+        Error(e) => return Error(map_wire_error(e)),
+    }
+    if frame_len < 4 {
+        return Error(Wire(wire.BadFrame))
+    }
+    let flen: u64 = int.widen(int.truncate::[i32, u32](frame_len))
+    if flen > wire.MAX_FRAME_SIZE {
+        return Error(MessageTooLarge)
+    }
+    let mut payload: Bytes = list.with_capacity(flen)
+    match std.net.read_exact_to(mut rx, mut payload, flen, until) {
+        Ok(std.net.Complete) => {},
+        Ok(std.net.EmptyEof | std.net.ShortEof) => return Error(Net(Reset)),
+        Error(e) => return Error(map_net_error(e)),
+    }
+    let mut pos = 0u64
+    let got_corr = match wire.decode_response_header(view payload, mut pos, resp_flex) {
+        Ok(id) => id,
+        Error(e) => return Error(map_wire_error(e)),
+    }
+    if got_corr != expected_corr_id {
+        return Error(Wire(wire.BadFrame))
+    }
+    Ok((take payload, pos))
+}
+
+fn conn_rpc(
+    mut conn: BrokerConn,
+    api_key: i16,
+    api_version: i16,
+    req_flex: bool,
+    resp_flex: bool,
+    corr_id: i32,
+    client_id: String,
+    body: View[Bytes],
+    until: Until,
+) -> Result[(Bytes, u64), KafkaError] waits {
+    send_frame(mut conn.tx, api_key, api_version, corr_id, client_id, req_flex, body, until)?
+    recv_frame(mut conn.rx, corr_id, resp_flex, until)
+}
+
+fn negotiate_api_versions(
+    mut conn: BrokerConn,
+    client_id: String,
+    mut next_corr: i32,
+    until: Until,
+) -> Result[List[wire.ApiVersionRange], KafkaError] waits {
+    let cid3 = next_corr
+    next_corr = int.wrapping_add(next_corr, 1i32)
+    let req3 = wire.encode_api_versions_request(3i16, "hirsel-kafka", "1.0.0")
+    let (
+        buf3,
+        mut pos3,
+    ) = conn_rpc(
+        mut conn,
+        wire.API_API_VERSIONS,
+        3i16,
+        true,
+        false,
+        cid3,
+        client_id,
+        view req3,
+        until,
+    )?
+    let resp3 = match wire.decode_api_versions_response(3i16, view buf3, mut pos3) {
+        Ok(r) => r,
+        Error(e) => return Error(map_wire_error(e)),
+    }
+    if resp3.error_code == wire.ERR_NONE {
+        return Ok(clone(resp3.apis))
+    }
+    if resp3.error_code != wire.ERR_UNSUPPORTED_VERSION {
+        return Error(map_protocol_error(resp3.error_code))
+    }
+    let cid0 = next_corr
+    next_corr = int.wrapping_add(next_corr, 1i32)
+    let req0 = wire.encode_api_versions_request(0i16, "hirsel-kafka", "1.0.0")
+    let (
+        buf0,
+        mut pos0,
+    ) = conn_rpc(
+        mut conn,
+        wire.API_API_VERSIONS,
+        0i16,
+        false,
+        false,
+        cid0,
+        client_id,
+        view req0,
+        until,
+    )?
+    let resp0 = match wire.decode_api_versions_response(0i16, view buf0, mut pos0) {
+        Ok(r) => r,
+        Error(e) => return Error(map_wire_error(e)),
+    }
+    if resp0.error_code != wire.ERR_NONE {
+        return Error(map_protocol_error(resp0.error_code))
+    }
+    Ok(clone(resp0.apis))
+}
+
+fn authenticate_sasl(
+    mut conn: BrokerConn,
+    rand: Random,
+    client_id: String,
+    sasl: Sasl,
+    mut next_corr: i32,
+    until: Until,
+) -> Result[(), KafkaError] waits {
+    let mech = match sasl {
+        Plain(_, _) => "PLAIN",
+        ScramSha256(_, _) => "SCRAM-SHA-256",
+        ScramSha512(_, _) => "SCRAM-SHA-512",
+    }
+    let hs_ver = pick_version(view conn.apis, wire.API_SASL_HANDSHAKE, 1i16, 1i16)?
+    let hs_cid = next_corr
+    next_corr = int.wrapping_add(next_corr, 1i32)
+    let hs_body = wire.encode_sasl_handshake_request(mech)
+    let (
+        hs_buf,
+        mut hs_pos,
+    ) = conn_rpc(
+        mut conn,
+        wire.API_SASL_HANDSHAKE,
+        hs_ver,
+        false,
+        false,
+        hs_cid,
+        client_id,
+        view hs_body,
+        until,
+    )?
+    let hs_resp = match wire.decode_sasl_handshake_response(view hs_buf, mut hs_pos) {
+        Ok(r) => r,
+        Error(e) => return Error(map_wire_error(e)),
+    }
+    if hs_resp.error_code != wire.ERR_NONE {
+        return Error(AuthFailed)
+    }
+    let auth_ver = pick_version(view conn.apis, wire.API_SASL_AUTHENTICATE, 0i16, 2i16)?
+    let auth_flex = auth_ver >= 2i16
+    match sasl {
+        Plain(user, pass) => {
+            let payload = wire.sasl_plain_payload(user, view pass)
+            let req = wire.encode_sasl_auth_request(auth_ver, view payload)
+            let cid = next_corr
+            next_corr = int.wrapping_add(next_corr, 1i32)
+            let (
+                abuf,
+                mut apos,
+            ) = conn_rpc(
+                mut conn,
+                wire.API_SASL_AUTHENTICATE,
+                auth_ver,
+                auth_flex,
+                auth_flex,
+                cid,
+                client_id,
+                view req,
+                until,
+            )?
+            let aresp = match wire.decode_sasl_auth_response(auth_ver, view abuf, mut apos) {
+                Ok(r) => r,
+                Error(e) => return Error(map_wire_error(e)),
+            }
+            if aresp.error_code != wire.ERR_NONE {
+                return Error(AuthFailed)
+            }
+            Ok(())
+        },
+        ScramSha256(
+            user,
+            pass_secret,
+        ) => run_scram_auth(
+            mut conn,
+            rand,
+            client_id,
+            wire.Scram256,
+            user,
+            pass_secret,
+            auth_ver,
+            auth_flex,
+            mut next_corr,
+            until,
+        ),
+        ScramSha512(
+            user,
+            pass_secret,
+        ) => run_scram_auth(
+            mut conn,
+            rand,
+            client_id,
+            wire.Scram512,
+            user,
+            pass_secret,
+            auth_ver,
+            auth_flex,
+            mut next_corr,
+            until,
+        ),
+    }
+}
+
+fn run_scram_auth(
+    mut conn: BrokerConn,
+    rand: Random,
+    client_id: String,
+    alg: wire.ScramAlg,
+    user: String,
+    pass_secret: Secret[Bytes],
+    auth_ver: i16,
+    auth_flex: bool,
+    mut next_corr: i32,
+    until: Until,
+) -> Result[(), KafkaError] waits {
+    let nonce = wire.scram_generate_nonce(rand)
+    let (mut st, cfirst) = wire.scram_client_first(alg, user, nonce)
+    let req1 = wire.encode_sasl_auth_request(auth_ver, view cfirst)
+    let cid1 = next_corr
+    next_corr = int.wrapping_add(next_corr, 1i32)
+    let (
+        buf1,
+        mut pos1,
+    ) = conn_rpc(
+        mut conn,
+        wire.API_SASL_AUTHENTICATE,
+        auth_ver,
+        auth_flex,
+        auth_flex,
+        cid1,
+        client_id,
+        view req1,
+        until,
+    )?
+    let resp1 = match wire.decode_sasl_auth_response(auth_ver, view buf1, mut pos1) {
+        Ok(r) => r,
+        Error(e) => return Error(map_wire_error(e)),
+    }
+    if resp1.error_code != wire.ERR_NONE {
+        return Error(AuthFailed)
+    }
+    let Ok(
+        cfinal,
+    ) = wire.scram_client_final_secret(
+        mut st,
+        pass_secret,
+        view resp1.auth_bytes,
+        4096u32,
+        1048576u32,
+    ) else {
+        return Error(AuthFailed)
+    }
+    let req2 = wire.encode_sasl_auth_request(auth_ver, view cfinal)
+    let cid2 = next_corr
+    next_corr = int.wrapping_add(next_corr, 1i32)
+    let (
+        buf2,
+        mut pos2,
+    ) = conn_rpc(
+        mut conn,
+        wire.API_SASL_AUTHENTICATE,
+        auth_ver,
+        auth_flex,
+        auth_flex,
+        cid2,
+        client_id,
+        view req2,
+        until,
+    )?
+    let resp2 = match wire.decode_sasl_auth_response(auth_ver, view buf2, mut pos2) {
+        Ok(r) => r,
+        Error(e) => return Error(map_wire_error(e)),
+    }
+    if resp2.error_code != wire.ERR_NONE {
+        return Error(AuthFailed)
+    }
+    if let Error(_) = wire.scram_verify_server_final(st, view resp2.auth_bytes) {
+        return Error(AuthFailed)
+    }
+    Ok(())
+}
+
+fn dial_broker(
+    network: Net,
+    rand: Random,
+    cfg: ClientConfig,
+    node_id: i32,
+    endpoint: String,
+    mut next_corr: i32,
+    until: Until,
+) -> Result[BrokerConn, KafkaError] waits {
+    let (addr, host_name) = resolve_endpoint(network, endpoint, until)?
+    let sock = match host.connect(network, addr, until) {
+        Ok(take s) => take s,
+        Error(e) => return Error(map_net_error(e)),
+    }
+    let (take rx, take tx) = match cfg.tls {
+        None => net.split(take sock),
+        Some(tcfg) => {
+            let sni = match tcfg.server_name {
+                Some(name) => clone(name),
+                None => clone(host_name),
+            }
+            match tls.connect(network, take sock, sni, clone(tcfg.trust), clone(tcfg.alpn), until) {
+                Ok((take r, take w, _)) => (take r, take w),
+                Error(e) => return Error(map_net_error(e)),
+            }
+        },
+    }
+    let mut conn = match BrokerConn(
+        node_id: node_id,
+        endpoint: clone(endpoint),
+        rx: take rx,
+        tx: take tx,
+        apis: list.new(),
+    ) {
+        Ok(take c) => take c,
+        Error((cap, _)) => return Error(Capacity(cap)),
+    }
+    let apis = negotiate_api_versions(mut conn, cfg.client_id, mut next_corr, until)?
+    conn.apis = take apis
+    if let Some(sasl) = cfg.sasl {
+        authenticate_sasl(mut conn, rand, cfg.client_id, sasl, mut next_corr, until)?
+    }
+    Ok(take conn)
+}
+
+fn find_conn_idx(conns: View[List[BrokerConn]], node_id: i32) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(conns) {
+        if conns[i].node_id == node_id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn drop_conn_by_node(mut c: Client, node_id: i32) {
+    let mut kept: List[BrokerConn] = list.new()
+    while let Some(take conn) = list.pop(mut c.conns) {
+        if conn.node_id != node_id {
+            list.push(mut kept, take conn)
+        }
+    }
+    while let Some(take conn) = list.pop(mut kept) {
+        list.push(mut c.conns, take conn)
+    }
+}
+
+fn endpoint_for_node(brokers: View[List[BrokerEndpoint]], node_id: i32) -> Option[String] {
+    for i in 0u64 .. list.len(brokers) {
+        if brokers[i].node_id == node_id {
+            return Some("\(brokers[i].host):\(brokers[i].port)")
+        }
+    }
+    None
+}
+
+fn ensure_broker_conn(mut c: Client, node_id: i32, until: Until) -> Result[u64, KafkaError] waits {
+    if let Some(idx) = find_conn_idx(view c.conns, node_id) {
+        return Ok(idx)
+    }
+    let Some(ep) = endpoint_for_node(view c.brokers, node_id) else {
+        return Error(NotLeader)
+    }
+    let mut next_corr = c.next_corr_id
+    let conn = dial_broker(c.net, c.rand, c.cfg, node_id, ep, mut next_corr, until)?
+    c.next_corr_id = next_corr
+    let idx = list.len(c.conns)
+    list.push(mut c.conns, take conn)
+    Ok(idx)
+}
+
+fn ensure_any_conn(mut c: Client, until: Until) -> Result[u64, KafkaError] waits {
+    if list.len(c.conns) > 0 {
+        return Ok(0)
+    }
+    let mut last_err: KafkaError = BadConfig("no reachable broker")
+    for i in 0u64 .. list.len(c.brokers) {
+        let ep = "\(c.brokers[i].host):\(c.brokers[i].port)"
+        let mut next_corr = c.next_corr_id
+        match dial_broker(c.net, c.rand, c.cfg, c.brokers[i].node_id, ep, mut next_corr, until) {
+            Ok(take conn) => {
+                c.next_corr_id = next_corr
+                list.push(mut c.conns, take conn)
+                return Ok(0)
+            },
+            Error(take e) => {
+                c.next_corr_id = next_corr
+                last_err = take e
+            },
+        }
+    }
+    for i in 0u64 .. list.len(c.cfg.seeds) {
+        let mut next_corr = c.next_corr_id
+        match dial_broker(c.net, c.rand, c.cfg, -1i32, c.cfg.seeds[i], mut next_corr, until) {
+            Ok(take conn) => {
+                c.next_corr_id = next_corr
+                list.push(mut c.conns, take conn)
+                return Ok(0)
+            },
+            Error(take e) => {
+                c.next_corr_id = next_corr
+                last_err = take e
+            },
+        }
+    }
+    Error(last_err)
+}
+
+fn refresh_metadata(
+    mut c: Client,
+    topics: Option[List[String]],
+    until: Until,
+) -> Result[(), KafkaError] waits {
+    let mut attempt = 0u32
+    let mut last_err: KafkaError = Net(Reset)
+    while attempt < 2 {
+        attempt += 1
+        let idx = ensure_any_conn(mut c, until)?
+        let node_id = c.conns[idx].node_id
+        let ver = pick_version(view c.conns[idx].apis, wire.API_METADATA, 1i16, 9i16)?
+        let flex = ver >= 9i16
+        let req_body = match topics {
+            None => wire.encode_metadata_request(ver, None),
+            Some(ts) => wire.encode_metadata_request(ver, Some(view ts)),
+        }
+        let cid = c.next_corr_id
+        c.next_corr_id = int.wrapping_add(c.next_corr_id, 1i32)
+        let rpc_res = conn_rpc(
+            mut c.conns[idx],
+            wire.API_METADATA,
+            ver,
+            flex,
+            flex,
+            cid,
+            c.cfg.client_id,
+            view req_body,
+            until,
+        )
+        match rpc_res {
+            Ok((buf, pos0)) => {
+                let mut pos = pos0
+                let meta = match wire.decode_metadata_response(ver, view buf, mut pos) {
+                    Ok(m) => m,
+                    Error(e) => return Error(map_wire_error(e)),
+                }
+                let mut new_brokers: List[
+                    BrokerEndpoint,
+                ] = list.with_capacity(list.len(meta.brokers))
+                for i in 0u64 .. list.len(meta.brokers) {
+                    let b = meta.brokers[i]
+                    if b.port >= 0 && b.port <= 65535 {
+                        list.push(
+                            mut new_brokers,
+                            BrokerEndpoint(
+                                node_id: b.node_id,
+                                host: clone(b.host),
+                                port: int.truncate::[i32, u16](b.port),
+                            ),
+                        )
+                    }
+                }
+                if list.len(new_brokers) > 0 {
+                    for i in 0u64 .. list.len(c.conns) {
+                        if c.conns[i].node_id < 0 {
+                            for j in 0u64 .. list.len(new_brokers) {
+                                let ep = "\(new_brokers[j].host):\(new_brokers[j].port)"
+                                if ep == c.conns[i].endpoint {
+                                    c.conns[i].node_id = new_brokers[j].node_id
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    c.brokers = take new_brokers
+                }
+                for i in 0u64 .. list.len(meta.topics) {
+                    let tm = meta.topics[i]
+                    if tm.error_code != wire.ERR_NONE {
+                        continue
+                    }
+                    for j in 0u64 .. list.len(tm.partitions) {
+                        let pm = tm.partitions[j]
+                        if pm.error_code == wire.ERR_NONE && pm.leader_id >= 0 {
+                            let pk = partition_key(tm.name, pm.partition_index)
+                            map.insert(
+                                mut c.leaders,
+                                take pk,
+                                PartitionLeader(
+                                    node_id: pm.leader_id,
+                                    leader_epoch: pm.leader_epoch,
+                                ),
+                            )
+                        }
+                    }
+                }
+                return Ok(())
+            },
+            Error(take e) => {
+                drop_conn_by_node(mut c, node_id)
+                last_err = take e
+            },
+        }
+    }
+    Error(last_err)
+}
+
+fn ensure_producer_id(mut c: Client, until: Until) -> Result[(), KafkaError] waits {
+    if c.producer_id >= 0 {
+        return Ok(())
+    }
+    let mut attempt = 0u32
+    let mut last_err: KafkaError = Net(Reset)
+    while attempt < 2 {
+        attempt += 1
+        let idx = ensure_any_conn(mut c, until)?
+        let node_id = c.conns[idx].node_id
+        let ver = pick_version(view c.conns[idx].apis, wire.API_INIT_PRODUCER_ID, 0i16, 4i16)?
+        let flex = ver >= 2i16
+        let timeout_ms: i32 = if c.cfg.request_timeout_ms == 0 {
+            30000i32
+        } else {
+            int.truncate::[u32, i32](c.cfg.request_timeout_ms)
+        }
+        let body = wire.encode_init_producer_id_request(ver, timeout_ms)
+        let cid = c.next_corr_id
+        c.next_corr_id = int.wrapping_add(c.next_corr_id, 1i32)
+        match conn_rpc(
+            mut c.conns[idx],
+            wire.API_INIT_PRODUCER_ID,
+            ver,
+            flex,
+            flex,
+            cid,
+            c.cfg.client_id,
+            view body,
+            until,
+        ) {
+            Ok((buf, pos0)) => {
+                let mut pos = pos0
+                let resp = match wire.decode_init_producer_id_response(ver, view buf, mut pos) {
+                    Ok(r) => r,
+                    Error(e) => return Error(map_wire_error(e)),
+                }
+                if resp.error_code != wire.ERR_NONE {
+                    return Error(map_protocol_error(resp.error_code))
+                }
+                c.producer_id = resp.producer_id
+                c.producer_epoch = resp.producer_epoch
+                return Ok(())
+            },
+            Error(take e) => {
+                drop_conn_by_node(mut c, node_id)
+                last_err = take e
+            },
+        }
+    }
+    Error(last_err)
+}
+
+fn find_leader(
+    mut c: Client,
+    topic: String,
+    partition: i32,
+    until: Until,
+) -> Result[PartitionLeader, KafkaError] waits {
+    let pk = partition_key(topic, partition)
+    if let Some(pl) = map.get(c.leaders, pk) {
+        return Ok(PartitionLeader(node_id: pl.node_id, leader_epoch: pl.leader_epoch))
+    }
+    refresh_metadata(mut c, Some([clone(topic)]), until)?
+    if let Some(pl) = map.get(c.leaders, pk) {
+        return Ok(PartitionLeader(node_id: pl.node_id, leader_epoch: pl.leader_epoch))
+    }
+    Error(UnknownTopicOrPartition)
+}
+
+pub fn connect(
+    net: Net,
+    clock: Clock,
+    rand: Random,
+    take cfg: ClientConfig,
+) -> Result[Client, KafkaError] waits {
+    if list.len(cfg.seeds) == 0 {
+        return Error(BadConfig("at least one seed broker is required"))
+    }
+    let timeout_ms: u64 = if cfg.request_timeout_ms == 0 {
+        30000
+    } else {
+        int.widen(cfg.request_timeout_ms)
+    }
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), timeout_ms))
+    let mut next_corr = 1i32
+    let mut first_conn: Option[BrokerConn] = None
+    let mut last_err: KafkaError = BadConfig("no seed brokers")
+    for i in 0u64 .. list.len(cfg.seeds) {
+        match dial_broker(net, rand, cfg, -1i32, cfg.seeds[i], mut next_corr, until) {
+            Ok(take conn) => {
+                first_conn = Some(take conn)
+                break
+            },
+            Error(take e) => {
+                last_err = take e
+            },
+        }
+    }
+    let Some(take seed_conn) = take first_conn else {
+        return Error(last_err)
+    }
+    let mut conns: List[BrokerConn] = list.new()
+    list.push(mut conns, take seed_conn)
+    let mut client = match Client(
+        net: net,
+        clock: clock,
+        rand: rand,
+        cfg: take cfg,
+        brokers: list.new(),
+        conns: take conns,
+        leaders: map.new(),
+        coordinators: map.new(),
+        producer_id: -1i64,
+        producer_epoch: -1i16,
+        sequences: map.new(),
+        next_corr_id: next_corr,
+    ) {
+        Ok(take cl) => take cl,
+        Error((cap, _)) => return Error(Capacity(cap)),
+    }
+    refresh_metadata(mut client, None, until)?
+    Ok(take client)
+}
+
+type PartitionBatchGroup {
+    topic: String,
+    partition: i32,
+    records: List[wire.BatchRecord],
+    base_ts: i64
+}
+
+fn next_sequence(base_seq: i32, count: u64) -> i32 noalloc {
+    let added: u64 = int.widen(int.truncate::[i32, u32](base_seq)) + count
+    int.truncate::[u64, i32](added % 2147483648u64)
+}
+
+pub fn produce(
+    mut c: Client,
+    acks: Acks,
+    comp: Compression,
+    records: List[Record],
+    until: Until,
+) -> Result[List[ProduceAck], KafkaError] waits {
+    let total = list.len(records)
+    if total == 0 {
+        return Ok(list.new())
+    }
+    if acks != AcksNone {
+        ensure_producer_id(mut c, until)?
+    }
+    let mut groups: List[PartitionBatchGroup] = list.new()
+    let mut group_idx: Map[String, u64] = map.new()
+    for i in 0u64 .. total {
+        let part = match records[i].partition {
+            Some(p) => p,
+            None => 0i32,
+        }
+        let pk = partition_key(records[i].topic, part)
+        let gi = match map.get(group_idx, pk) {
+            Some(existing) => existing,
+            None => {
+                let idx = list.len(groups)
+                map.insert(mut group_idx, take pk, idx)
+                let base_ts = if records[i].timestamp_ms > 0 {
+                    records[i].timestamp_ms
+                } else {
+                    int.truncate::[u64, i64](host.wall_ms(c.clock))
+                }
+                list.push(
+                    mut groups,
+                    PartitionBatchGroup(
+                        topic: clone(records[i].topic),
+                        partition: part,
+                        records: list.new(),
+                        base_ts: base_ts,
+                    ),
+                )
+                idx
+            },
+        }
+        let rec_ts = if records[i].timestamp_ms > 0 {
+            records[i].timestamp_ms
+        } else {
+            groups[gi].base_ts
+        }
+        let offset_delta: i32 = int.truncate::[u64, i32](list.len(groups[gi].records))
+        let ts_delta: i64 = int.wrapping_sub(rec_ts, groups[gi].base_ts)
+        list.push(
+            mut groups[gi].records,
+            wire.BatchRecord(
+                offset_delta: offset_delta,
+                timestamp_delta: ts_delta,
+                key: clone(records[i].key),
+                value: clone(records[i].value),
+                headers: clone(records[i].headers),
+            ),
+        )
+    }
+    let wcomp = to_wire_compression(comp)
+    let timeout_ms: i32 = if c.cfg.request_timeout_ms == 0 {
+        30000i32
+    } else {
+        int.truncate::[u32, i32](c.cfg.request_timeout_ms)
+    }
+    let mut acks_out: List[ProduceAck] = list.with_capacity(list.len(groups))
+    for gi in 0u64 .. list.len(groups) {
+        let topic = clone(groups[gi].topic)
+        let part = groups[gi].partition
+        let base_ts = groups[gi].base_ts
+        let rec_count = list.len(groups[gi].records)
+        let pk = partition_key(topic, part)
+        let (pid, epoch, base_seq) = if acks == AcksNone {
+            (-1i64, -1i16, -1i32)
+        } else {
+            let seq = match map.get(c.sequences, pk) {
+                Some(s) => s,
+                None => 0i32,
+            }
+            (c.producer_id, c.producer_epoch, seq)
+        }
+        let mut batch_bytes: Bytes = list.new()
+        if let Error(
+            we,
+        ) = wire.encode_record_batch(
+            0i64,
+            wcomp,
+            pid,
+            epoch,
+            base_seq,
+            base_ts,
+            view groups[gi].records,
+            mut batch_bytes,
+        ) {
+            return Error(map_wire_error(we))
+        }
+        let mut attempt = 0u32
+        let mut done = false
+        let mut last_err: KafkaError = NotLeader
+        while attempt < 4 && !done {
+            attempt += 1
+            let leader = find_leader(mut c, topic, part, until)?
+            let conn_idx = match ensure_broker_conn(mut c, leader.node_id, until) {
+                Ok(idx) => idx,
+                Error(take e) => {
+                    last_err = take e
+                    let _ = refresh_metadata(mut c, Some([clone(topic)]), until)
+                    continue
+                },
+            }
+            let ver = pick_version(view c.conns[conn_idx].apis, wire.API_PRODUCE, 7i16, 9i16)?
+            let flex = ver >= 9i16
+            let req_topics: List[
+                wire.ProduceTopicReq,
+            ] = [
+                wire.ProduceTopicReq(
+                    topic: clone(topic),
+                    partitions: [
+                        wire.ProducePartitionReq(partition: part, batch_bytes: clone(batch_bytes)),
+                    ],
+                ),
+            ]
+            let req_body = wire.encode_produce_request(
+                ver,
+                acks_code(acks),
+                timeout_ms,
+                view req_topics,
+            )
+            let cid = c.next_corr_id
+            c.next_corr_id = int.wrapping_add(c.next_corr_id, 1i32)
+            if acks == AcksNone {
+                match send_frame(
+                    mut c.conns[conn_idx].tx,
+                    wire.API_PRODUCE,
+                    ver,
+                    cid,
+                    c.cfg.client_id,
+                    flex,
+                    view req_body,
+                    until,
+                ) {
+                    Ok(()) => {
+                        list.push(
+                            mut acks_out,
+                            ProduceAck(
+                                topic: clone(topic),
+                                partition: part,
+                                base_offset: -1i64,
+                                timestamp_ms: base_ts,
+                            ),
+                        )
+                        done = true
+                    },
+                    Error(take e) => {
+                        drop_conn_by_node(mut c, leader.node_id)
+                        last_err = take e
+                        let _ = refresh_metadata(mut c, Some([clone(topic)]), until)
+                    },
+                }
+            } else {
+                match conn_rpc(
+                    mut c.conns[conn_idx],
+                    wire.API_PRODUCE,
+                    ver,
+                    flex,
+                    flex,
+                    cid,
+                    c.cfg.client_id,
+                    view req_body,
+                    until,
+                ) {
+                    Ok((buf, pos0)) => {
+                        let mut pos = pos0
+                        let resps = match wire.decode_produce_response(ver, view buf, mut pos) {
+                            Ok(r) => r,
+                            Error(e) => return Error(map_wire_error(e)),
+                        }
+                        if list.len(resps) == 0 {
+                            return Error(Wire(wire.BadFrame))
+                        }
+                        let pr = resps[0]
+                        if pr.error_code == wire.ERR_NONE
+                            || pr.error_code == wire.ERR_DUPLICATE_SEQUENCE_NUMBER {
+                            map.insert(
+                                mut c.sequences,
+                                clone(pk),
+                                next_sequence(base_seq, rec_count),
+                            )
+                            let ack_ts = if pr.log_append_time_ms >= 0 {
+                                pr.log_append_time_ms
+                            } else {
+                                base_ts
+                            }
+                            list.push(
+                                mut acks_out,
+                                ProduceAck(
+                                    topic: clone(topic),
+                                    partition: part,
+                                    base_offset: pr.base_offset,
+                                    timestamp_ms: ack_ts,
+                                ),
+                            )
+                            done = true
+                        } else if pr.error_code == wire.ERR_NOT_LEADER_OR_FOLLOWER
+                            || pr.error_code == wire.ERR_UNKNOWN_TOPIC_OR_PARTITION {
+                            last_err = map_protocol_error(pr.error_code)
+                            let _ = map.remove(mut c.leaders, pk)
+                            let _ = refresh_metadata(mut c, Some([clone(topic)]), until)
+                        } else {
+                            return Error(map_protocol_error(pr.error_code))
+                        }
+                    },
+                    Error(take e) => {
+                        if let Net(ne) = e {
+                            drop_conn_by_node(mut c, leader.node_id)
+                            last_err = Net(ne)
+                            let _ = refresh_metadata(mut c, Some([clone(topic)]), until)
+                        } else {
+                            return Error(take e)
+                        }
+                    },
+                }
+            }
+        }
+        if !done {
+            return Error(last_err)
+        }
+    }
+    Ok(take acks_out)
+}
+
+pub fn fetch(
+    mut c: Client,
+    topic: String,
+    partition: i32,
+    offset: i64,
+    max_bytes: u32,
+    until: Until,
+) -> Result[List[FetchRecord], KafkaError] waits {
+    let pk = partition_key(topic, partition)
+    let mut attempt = 0u32
+    let mut last_err: KafkaError = NotLeader
+    while attempt < 3 {
+        attempt += 1
+        let leader = find_leader(mut c, topic, partition, until)?
+        let conn_idx = match ensure_broker_conn(mut c, leader.node_id, until) {
+            Ok(idx) => idx,
+            Error(e) => {
+                last_err = e
+                let _ = refresh_metadata(mut c, Some([clone(topic)]), until)
+                continue
+            },
+        }
+        let ver = pick_version(view c.conns[conn_idx].apis, wire.API_FETCH, 7i16, 12i16)?
+        let flex = ver >= 12i16
+        let mb: i32 = if max_bytes == 0 {
+            1048576i32
+        } else if max_bytes > 2147483647u32 {
+            2147483647i32
+        } else {
+            int.truncate::[u32, i32](max_bytes)
+        }
+        let body = wire.encode_fetch_request(
+            ver,
+            500i32,
+            1i32,
+            mb,
+            topic,
+            partition,
+            offset,
+            leader.leader_epoch,
+        )
+        let cid = c.next_corr_id
+        c.next_corr_id = int.wrapping_add(c.next_corr_id, 1i32)
+        match conn_rpc(
+            mut c.conns[conn_idx],
+            wire.API_FETCH,
+            ver,
+            flex,
+            flex,
+            cid,
+            c.cfg.client_id,
+            view body,
+            until,
+        ) {
+            Ok((buf, pos0)) => {
+                let mut pos = pos0
+                let (top_err, parts) = match wire.decode_fetch_response(ver, view buf, mut pos) {
+                    Ok(r) => r,
+                    Error(e) => return Error(map_wire_error(e)),
+                }
+                if top_err != wire.ERR_NONE {
+                    return Error(map_protocol_error(top_err))
+                }
+                if list.len(parts) == 0 {
+                    return Ok(list.new())
+                }
+                let pr = parts[0]
+                if pr.error_code == wire.ERR_NOT_LEADER_OR_FOLLOWER
+                    || pr.error_code == wire.ERR_UNKNOWN_TOPIC_OR_PARTITION {
+                    last_err = map_protocol_error(pr.error_code)
+                    let _ = map.remove(mut c.leaders, pk)
+                    let _ = refresh_metadata(mut c, Some([clone(topic)]), until)
+                    continue
+                }
+                if pr.error_code != wire.ERR_NONE {
+                    return Error(map_protocol_error(pr.error_code))
+                }
+                let mut out: List[FetchRecord] = list.new()
+                if let Some(raw) = pr.records {
+                    let max_out = order.max(int.widen(max_bytes) * 8, wire.MAX_FRAME_SIZE)
+                    let batches = match wire.decode_record_batches(view raw, max_out, true) {
+                        Ok(bs) => bs,
+                        Error(e) => return Error(map_wire_error(e)),
+                    }
+                    for bi in 0u64 .. list.len(batches) {
+                        if batches[bi].is_control {
+                            continue
+                        }
+                        let base_off = batches[bi].base_offset
+                        let base_ts = batches[bi].base_timestamp
+                        for ri in 0u64 .. list.len(batches[bi].records) {
+                            let abs_off = int.wrapping_add(
+                                base_off,
+                                int.widen(batches[bi].records[ri].offset_delta),
+                            )
+                            if abs_off < offset {
+                                continue
+                            }
+                            let abs_ts = int.wrapping_add(
+                                base_ts,
+                                batches[bi].records[ri].timestamp_delta,
+                            )
+                            list.push(
+                                mut out,
+                                FetchRecord(
+                                    topic: clone(topic),
+                                    partition: partition,
+                                    offset: abs_off,
+                                    timestamp_ms: abs_ts,
+                                    key: clone(batches[bi].records[ri].key),
+                                    value: clone(batches[bi].records[ri].value),
+                                    headers: clone(batches[bi].records[ri].headers),
+                                ),
+                            )
+                        }
+                    }
+                }
+                return Ok(take out)
+            },
+            Error(take e) => {
+                if let Net(ne) = e {
+                    drop_conn_by_node(mut c, leader.node_id)
+                    last_err = Net(ne)
+                    let _ = refresh_metadata(mut c, Some([clone(topic)]), until)
+                } else {
+                    return Error(take e)
+                }
+            },
+        }
+    }
+    Error(last_err)
+}
+
+pub fn list_offsets(
+    mut c: Client,
+    topic: String,
+    partition: i32,
+    timestamp_ms: i64,
+    until: Until,
+) -> Result[i64, KafkaError] waits {
+    let pk = partition_key(topic, partition)
+    let mut attempt = 0u32
+    let mut last_err: KafkaError = NotLeader
+    while attempt < 3 {
+        attempt += 1
+        let leader = find_leader(mut c, topic, partition, until)?
+        let conn_idx = match ensure_broker_conn(mut c, leader.node_id, until) {
+            Ok(idx) => idx,
+            Error(e) => {
+                last_err = e
+                let _ = refresh_metadata(mut c, Some([clone(topic)]), until)
+                continue
+            },
+        }
+        let ver = pick_version(view c.conns[conn_idx].apis, wire.API_LIST_OFFSETS, 2i16, 6i16)?
+        let flex = ver >= 6i16
+        let body = wire.encode_list_offsets_request(
+            ver,
+            topic,
+            partition,
+            leader.leader_epoch,
+            timestamp_ms,
+        )
+        let cid = c.next_corr_id
+        c.next_corr_id = int.wrapping_add(c.next_corr_id, 1i32)
+        match conn_rpc(
+            mut c.conns[conn_idx],
+            wire.API_LIST_OFFSETS,
+            ver,
+            flex,
+            flex,
+            cid,
+            c.cfg.client_id,
+            view body,
+            until,
+        ) {
+            Ok((buf, pos0)) => {
+                let mut pos = pos0
+                let parts = match wire.decode_list_offsets_response(ver, view buf, mut pos) {
+                    Ok(r) => r,
+                    Error(e) => return Error(map_wire_error(e)),
+                }
+                if list.len(parts) == 0 {
+                    return Error(UnknownTopicOrPartition)
+                }
+                let pr = parts[0]
+                if pr.error_code == wire.ERR_NOT_LEADER_OR_FOLLOWER
+                    || pr.error_code == wire.ERR_UNKNOWN_TOPIC_OR_PARTITION {
+                    last_err = map_protocol_error(pr.error_code)
+                    let _ = map.remove(mut c.leaders, pk)
+                    let _ = refresh_metadata(mut c, Some([clone(topic)]), until)
+                    continue
+                }
+                if pr.error_code != wire.ERR_NONE {
+                    return Error(map_protocol_error(pr.error_code))
+                }
+                return Ok(pr.offset)
+            },
+            Error(take e) => {
+                if let Net(ne) = e {
+                    drop_conn_by_node(mut c, leader.node_id)
+                    last_err = Net(ne)
+                    let _ = refresh_metadata(mut c, Some([clone(topic)]), until)
+                } else {
+                    return Error(take e)
+                }
+            },
+        }
+    }
+    Error(last_err)
+}
+
+fn find_coordinator(mut c: Client, group: String, until: Until) -> Result[i32, KafkaError] waits {
+    if let Some(node_id) = map.get(c.coordinators, group) {
+        return Ok(node_id)
+    }
+    let idx = ensure_any_conn(mut c, until)?
+    let node_id = c.conns[idx].node_id
+    let ver = pick_version(view c.conns[idx].apis, wire.API_FIND_COORDINATOR, 1i16, 3i16)?
+    let flex = ver >= 3i16
+    let body = wire.encode_find_coordinator_request(ver, group)
+    let cid = c.next_corr_id
+    c.next_corr_id = int.wrapping_add(c.next_corr_id, 1i32)
+    match conn_rpc(
+        mut c.conns[idx],
+        wire.API_FIND_COORDINATOR,
+        ver,
+        flex,
+        flex,
+        cid,
+        c.cfg.client_id,
+        view body,
+        until,
+    ) {
+        Ok((buf, pos0)) => {
+            let mut pos = pos0
+            let resp = match wire.decode_find_coordinator_response(ver, view buf, mut pos) {
+                Ok(r) => r,
+                Error(e) => return Error(map_wire_error(e)),
+            }
+            if resp.error_code != wire.ERR_NONE {
+                return Error(map_protocol_error(resp.error_code))
+            }
+            let mut known = false
+            for i in 0u64 .. list.len(c.brokers) {
+                if c.brokers[i].node_id == resp.node_id {
+                    known = true
+                    break
+                }
+            }
+            if !known && resp.port >= 0 && resp.port <= 65535 {
+                list.push(
+                    mut c.brokers,
+                    BrokerEndpoint(
+                        node_id: resp.node_id,
+                        host: clone(resp.host),
+                        port: int.truncate::[i32, u16](resp.port),
+                    ),
+                )
+            }
+            map.insert(mut c.coordinators, clone(group), resp.node_id)
+            Ok(resp.node_id)
+        },
+        Error(take e) => {
+            if let Net(ne) = e {
+                drop_conn_by_node(mut c, node_id)
+                Error(Net(ne))
+            } else {
+                Error(take e)
+            }
+        },
+    }
+}
+
+pub fn commit_offset(
+    mut c: Client,
+    group: String,
+    topic: String,
+    partition: i32,
+    offset: i64,
+    until: Until,
+) -> Result[(), KafkaError] waits {
+    let mut attempt = 0u32
+    let mut last_err: KafkaError = Protocol(wire.ERR_NOT_COORDINATOR)
+    while attempt < 3 {
+        attempt += 1
+        let coord_id = find_coordinator(mut c, group, until)?
+        let conn_idx = match ensure_broker_conn(mut c, coord_id, until) {
+            Ok(idx) => idx,
+            Error(take e) => {
+                let _ = map.remove(mut c.coordinators, group)
+                last_err = take e
+                continue
+            },
+        }
+        let ver = pick_version(view c.conns[conn_idx].apis, wire.API_OFFSET_COMMIT, 5i16, 8i16)?
+        let flex = ver >= 8i16
+        let body = wire.encode_offset_commit_request(ver, group, topic, partition, offset)
+        let cid = c.next_corr_id
+        c.next_corr_id = int.wrapping_add(c.next_corr_id, 1i32)
+        match conn_rpc(
+            mut c.conns[conn_idx],
+            wire.API_OFFSET_COMMIT,
+            ver,
+            flex,
+            flex,
+            cid,
+            c.cfg.client_id,
+            view body,
+            until,
+        ) {
+            Ok((buf, pos0)) => {
+                let mut pos = pos0
+                let err = match wire.decode_offset_commit_response(ver, view buf, mut pos) {
+                    Ok(code) => code,
+                    Error(e) => return Error(map_wire_error(e)),
+                }
+                if err == wire.ERR_NONE {
+                    return Ok(())
+                }
+                if err == wire.ERR_NOT_COORDINATOR || err == wire.ERR_COORDINATOR_NOT_AVAILABLE {
+                    let _ = map.remove(mut c.coordinators, group)
+                    last_err = map_protocol_error(err)
+                    continue
+                }
+                return Error(map_protocol_error(err))
+            },
+            Error(take e) => {
+                if let Net(ne) = e {
+                    drop_conn_by_node(mut c, coord_id)
+                    let _ = map.remove(mut c.coordinators, group)
+                    last_err = Net(ne)
+                } else {
+                    return Error(take e)
+                }
+            },
+        }
+    }
+    Error(last_err)
+}
+
+pub fn fetch_offset(
+    mut c: Client,
+    group: String,
+    topic: String,
+    partition: i32,
+    until: Until,
+) -> Result[Option[i64], KafkaError] waits {
+    let mut attempt = 0u32
+    let mut last_err: KafkaError = Protocol(wire.ERR_NOT_COORDINATOR)
+    while attempt < 3 {
+        attempt += 1
+        let coord_id = find_coordinator(mut c, group, until)?
+        let conn_idx = match ensure_broker_conn(mut c, coord_id, until) {
+            Ok(idx) => idx,
+            Error(take e) => {
+                let _ = map.remove(mut c.coordinators, group)
+                last_err = take e
+                continue
+            },
+        }
+        let ver = pick_version(view c.conns[conn_idx].apis, wire.API_OFFSET_FETCH, 2i16, 7i16)?
+        let flex = ver >= 6i16
+        let body = wire.encode_offset_fetch_request(ver, group, topic, partition)
+        let cid = c.next_corr_id
+        c.next_corr_id = int.wrapping_add(c.next_corr_id, 1i32)
+        match conn_rpc(
+            mut c.conns[conn_idx],
+            wire.API_OFFSET_FETCH,
+            ver,
+            flex,
+            flex,
+            cid,
+            c.cfg.client_id,
+            view body,
+            until,
+        ) {
+            Ok((buf, pos0)) => {
+                let mut pos = pos0
+                let res = match wire.decode_offset_fetch_response(ver, view buf, mut pos) {
+                    Ok(r) => r,
+                    Error(e) => return Error(map_wire_error(e)),
+                }
+                if res.error_code == wire.ERR_NONE {
+                    if res.offset < 0 {
+                        return Ok(None)
+                    }
+                    return Ok(Some(res.offset))
+                }
+                if res.error_code == wire.ERR_NOT_COORDINATOR
+                    || res.error_code == wire.ERR_COORDINATOR_NOT_AVAILABLE {
+                    let _ = map.remove(mut c.coordinators, group)
+                    last_err = map_protocol_error(res.error_code)
+                    continue
+                }
+                return Error(map_protocol_error(res.error_code))
+            },
+            Error(take e) => {
+                if let Net(ne) = e {
+                    drop_conn_by_node(mut c, coord_id)
+                    let _ = map.remove(mut c.coordinators, group)
+                    last_err = Net(ne)
+                } else {
+                    return Error(take e)
+                }
+            },
+        }
+    }
+    Error(last_err)
+}
+
+pub fn close(take c: Client) waits {
+    let _ = take c
+}

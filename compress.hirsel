@@ -1,0 +1,485 @@
+pub type Compression: key = None | Gzip | Snappy | Lz4 | Zstd
+
+pub type WireError: key =
+    Truncated
+    | BadVarint
+    | BadUtf8
+    | BadMagic
+    | BadCrc
+    | UnsupportedCompression(u8)
+    | CompressionFailed
+    | OutputLimit
+    | FrameTooLarge
+    | BadFrame
+
+const XXH32_PRIME1: u32 = 2654435761u32
+
+const XXH32_PRIME2: u32 = 2246822519u32
+
+const XXH32_PRIME3: u32 = 3266489917u32
+
+const XXH32_PRIME4: u32 = 668265263u32
+
+const XXH32_PRIME5: u32 = 374761393u32
+
+fn xxh32_round(acc: u32, lane: u32) -> u32 noalloc {
+    let a = int.wrapping_add(acc, int.wrapping_mul(lane, XXH32_PRIME2))
+    int.wrapping_mul(int.rotate_left(a, 13), XXH32_PRIME1)
+}
+
+pub fn xxhash32(data: View[Bytes], seed: u32) -> u32 noalloc {
+    let len = list.len(data)
+    let mut p = 0u64
+    let mut h: u32 = if len >= 16 {
+        let mut v1 = int.wrapping_add(int.wrapping_add(seed, XXH32_PRIME1), XXH32_PRIME2)
+        let mut v2 = int.wrapping_add(seed, XXH32_PRIME2)
+        let mut v3 = seed
+        let mut v4 = int.wrapping_sub(seed, XXH32_PRIME1)
+        let limit = len - 16
+        while p <= limit {
+            v1 = xxh32_round(v1, list.word_le(data, p))
+            v2 = xxh32_round(v2, list.word_le(data, p + 4))
+            v3 = xxh32_round(v3, list.word_le(data, p + 8))
+            v4 = xxh32_round(v4, list.word_le(data, p + 12))
+            p += 16
+        }
+        int.wrapping_add(
+            int.wrapping_add(int.rotate_left(v1, 1), int.rotate_left(v2, 7)),
+            int.wrapping_add(int.rotate_left(v3, 12), int.rotate_left(v4, 18)),
+        )
+    } else {
+        int.wrapping_add(seed, XXH32_PRIME5)
+    }
+    h = int.wrapping_add(h, int.truncate(len))
+    while p + 4 <= len {
+        let lane: u32 = list.word_le(data, p)
+        h = int.wrapping_add(h, int.wrapping_mul(lane, XXH32_PRIME3))
+        h = int.wrapping_mul(int.rotate_left(h, 17), XXH32_PRIME4)
+        p += 4
+    }
+    while p < len {
+        let b: u32 = int.widen(data[p])
+        h = int.wrapping_add(h, int.wrapping_mul(b, XXH32_PRIME5))
+        h = int.wrapping_mul(int.rotate_left(h, 11), XXH32_PRIME1)
+        p += 1
+    }
+    h ^= h >> 15
+    h = int.wrapping_mul(h, XXH32_PRIME2)
+    h ^= h >> 13
+    h = int.wrapping_mul(h, XXH32_PRIME3)
+    h ^= h >> 16
+    h
+}
+
+const XERIAL_MAGIC: Inline[u8, 8] = [0x82, 0x53, 0x4e, 0x41, 0x50, 0x50, 0x59, 0x00]
+
+const XERIAL_CHUNK_SIZE: u64 = 32768
+
+const LZ4_FRAME_MAGIC: u32 = 0x184d2204u32
+
+const LZ4_BLOCK_SIZE: u64 = 65536
+
+fn has_xerial_header(data: View[Bytes]) -> bool noalloc {
+    if list.len(data) < 16 {
+        return false
+    }
+    for i in 0u64 .. 8 {
+        if data[i] != XERIAL_MAGIC[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn compress_xerial_snappy(data: View[Bytes], mut out: Bytes) -> Result[(), WireError] {
+    for i in 0u64 .. 8 {
+        list.push(mut out, XERIAL_MAGIC[i])
+    }
+    list.put_word_be(mut out, 1u32)
+    list.put_word_be(mut out, 1u32)
+    let total = list.len(data)
+    if total == 0 {
+        let mut chunk_out: Bytes = list.new()
+        let Ok(()) = snappy.encode_into(b"", mut chunk_out) else {
+            return Error(CompressionFailed)
+        }
+        list.put_word_be(mut out, int.truncate::[u64, u32](list.len(chunk_out)))
+        list.append(mut out, chunk_out)
+        return Ok(())
+    }
+    let mut at = 0u64
+    let mut tmp: Bytes = list.new()
+    while at < total {
+        let end = order.min(at + XERIAL_CHUNK_SIZE, total)
+        list.clear(mut tmp)
+        let Ok(()) = snappy.encode_into(clone(list.slice(data, at, end)), mut tmp) else {
+            return Error(CompressionFailed)
+        }
+        list.put_word_be(mut out, int.truncate::[u64, u32](list.len(tmp)))
+        list.append(mut out, tmp)
+        at = end
+    }
+    Ok(())
+}
+
+fn decompress_snappy_kafka(
+    data: View[Bytes],
+    max_output: u64,
+    mut out: Bytes,
+) -> Result[(), WireError] {
+    let start = list.len(out)
+    if !has_xerial_header(data) {
+        match snappy.decode_into(clone(data), max_output, mut out) {
+            Ok(()) => return Ok(()),
+            Error(snappy.OutputLimit) => {
+                list.truncate(mut out, start)
+                return Error(OutputLimit)
+            },
+            Error(
+                snappy.Truncated
+                    | snappy.LengthOverflow
+                    | snappy.InvalidOffset
+                    | snappy.LengthMismatch,
+            ) => {
+                list.truncate(mut out, start)
+                return Error(CompressionFailed)
+            },
+        }
+    }
+    let total = list.len(data)
+    let mut at = 16u64
+    while at < total {
+        if total - at < 4 {
+            list.truncate(mut out, start)
+            return Error(Truncated)
+        }
+        let chunk_len: u64 = int.widen(list.word_be::[u32](data, at))
+        at += 4
+        if chunk_len > total - at {
+            list.truncate(mut out, start)
+            return Error(Truncated)
+        }
+        let written = list.len(out) - start
+        let budget = max_output - written
+        match snappy.decode_into(clone(list.slice(data, at, at + chunk_len)), budget, mut out) {
+            Ok(()) => {},
+            Error(snappy.OutputLimit) => {
+                list.truncate(mut out, start)
+                return Error(OutputLimit)
+            },
+            Error(
+                snappy.Truncated
+                    | snappy.LengthOverflow
+                    | snappy.InvalidOffset
+                    | snappy.LengthMismatch,
+            ) => {
+                list.truncate(mut out, start)
+                return Error(CompressionFailed)
+            },
+        }
+        at += chunk_len
+    }
+    Ok(())
+}
+
+fn compress_lz4_frame(data: View[Bytes], mut out: Bytes) -> Result[(), WireError] {
+    list.put_word_le(mut out, LZ4_FRAME_MAGIC)
+    let header_desc: Bytes = [0x64u8, 0x40u8]
+    let hc: u8 = int.truncate((xxhash32(view header_desc, 0u32) >> 8) & 0xff)
+    list.push(mut out, 0x64u8)
+    list.push(mut out, 0x40u8)
+    list.push(mut out, hc)
+    let total = list.len(data)
+    let mut at = 0u64
+    while at < total {
+        let end = order.min(at + LZ4_BLOCK_SIZE, total)
+        let raw_len = end - at
+        let raw_slice = clone(list.slice(data, at, end))
+        let Ok(compressed) = lz4.compress_default(clone(raw_slice)) else {
+            return Error(CompressionFailed)
+        }
+        if list.len(compressed) < raw_len {
+            let blen: u32 = int.truncate(list.len(compressed))
+            list.put_word_le(mut out, blen)
+            list.append(mut out, compressed)
+        } else {
+            let blen: u32 = int.truncate(raw_len) | 0x80000000u32
+            list.put_word_le(mut out, blen)
+            list.append(mut out, raw_slice)
+        }
+        at = end
+    }
+    list.put_word_le(mut out, 0u32)
+    let content_hash = xxhash32(data, 0u32)
+    list.put_word_le(mut out, content_hash)
+    Ok(())
+}
+
+fn lz4_max_block_size(bd: u8) -> Option[u64] noalloc {
+    let code = (bd >> 4) & 7
+    if code == 4 {
+        Some(65536)
+    } else if code == 5 {
+        Some(262144)
+    } else if code == 6 {
+        Some(1048576)
+    } else if code == 7 {
+        Some(4194304)
+    } else {
+        None
+    }
+}
+
+fn decompress_lz4_frame(
+    data: View[Bytes],
+    max_output: u64,
+    mut out: Bytes,
+) -> Result[(), WireError] {
+    let start = list.len(out)
+    let total = list.len(data)
+    if total < 7 {
+        return Error(Truncated)
+    }
+    let magic: u32 = list.word_le(data, 0)
+    if magic != LZ4_FRAME_MAGIC {
+        return Error(BadMagic)
+    }
+    let flg = data[4]
+    let bd = data[5]
+    if ((flg >> 6) & 3) != 1 || (flg & 2) != 0 || (bd & 0x8f) != 0 {
+        return Error(BadFrame)
+    }
+    let has_block_checksum = (flg & 0x10) != 0
+    let has_content_size = (flg & 0x08) != 0
+    let has_content_checksum = (flg & 0x04) != 0
+    let has_dict_id = (flg & 0x01) != 0
+    if has_dict_id {
+        return Error(BadFrame)
+    }
+    let Some(max_block) = lz4_max_block_size(bd) else {
+        return Error(BadFrame)
+    }
+    let mut at = 6u64
+    let mut declared_size: Option[u64] = None
+    if has_content_size {
+        if total - at < 8 {
+            return Error(Truncated)
+        }
+        let sz: u64 = list.word_le(data, at)
+        if sz > max_output {
+            return Error(OutputLimit)
+        }
+        declared_size = Some(sz)
+        at += 8
+    }
+    if at >= total {
+        return Error(Truncated)
+    }
+    let expected_hc: u8 = int.truncate((xxhash32(list.slice(data, 4, at), 0u32) >> 8) & 0xff)
+    if data[at] != expected_hc {
+        return Error(BadCrc)
+    }
+    at += 1
+    loop {
+        if total - at < 4 {
+            list.truncate(mut out, start)
+            return Error(Truncated)
+        }
+        let raw_hdr: u32 = list.word_le(data, at)
+        at += 4
+        if raw_hdr == 0 {
+            break
+        }
+        let uncompressed = (raw_hdr & 0x80000000u32) != 0
+        let blen: u64 = int.widen(raw_hdr & 0x7fffffffu32)
+        if blen > max_block || blen > total - at {
+            list.truncate(mut out, start)
+            return Error(
+                if blen > total - at {
+                    Truncated
+                } else {
+                    BadFrame
+                },
+            )
+        }
+        let block_slice = list.slice(data, at, at + blen)
+        at += blen
+        if has_block_checksum {
+            if total - at < 4 {
+                list.truncate(mut out, start)
+                return Error(Truncated)
+            }
+            let want_bc: u32 = list.word_le(data, at)
+            at += 4
+            if xxhash32(block_slice, 0u32) != want_bc {
+                list.truncate(mut out, start)
+                return Error(BadCrc)
+            }
+        }
+        let written = list.len(out) - start
+        let budget = max_output - written
+        if uncompressed {
+            if blen > budget {
+                list.truncate(mut out, start)
+                return Error(OutputLimit)
+            }
+            list.append(mut out, block_slice)
+        } else {
+            let block_limit = order.min(max_block, budget)
+            match lz4.decompress_into(clone(block_slice), block_limit, mut out) {
+                Ok(()) => {},
+                Error(lz4.OutputLimit) => {
+                    list.truncate(mut out, start)
+                    return Error(OutputLimit)
+                },
+                Error(lz4.Truncated | lz4.InvalidOffset | lz4.InputLimit | lz4.Closed) => {
+                    list.truncate(mut out, start)
+                    return Error(CompressionFailed)
+                },
+            }
+        }
+    }
+    let decoded_len = list.len(out) - start
+    if let Some(sz) = declared_size {
+        if decoded_len != sz {
+            list.truncate(mut out, start)
+            return Error(BadFrame)
+        }
+    }
+    if has_content_checksum {
+        if total - at < 4 {
+            list.truncate(mut out, start)
+            return Error(Truncated)
+        }
+        let want_cc: u32 = list.word_le(data, at)
+        at += 4
+        let got_cc = xxhash32(list.slice(out, start, list.len(out)), 0u32)
+        if got_cc != want_cc {
+            list.truncate(mut out, start)
+            return Error(BadCrc)
+        }
+    }
+    Ok(())
+}
+
+pub fn compress_payload(
+    codec: Compression,
+    data: View[Bytes],
+    mut out: Bytes,
+) -> Result[(), WireError] {
+    let start = list.len(out)
+    let res = match codec {
+        None => {
+            list.append(mut out, data)
+            Ok(())
+        },
+        Gzip => match std.flate.checked_level(6) {
+            Some(lvl) => {
+                std.flate.encode(mut out, std.flate.Gzip, clone(data), lvl)
+                Ok(())
+            },
+            None => Error(CompressionFailed),
+        },
+        Snappy => compress_xerial_snappy(data, mut out),
+        Lz4 => compress_lz4_frame(data, mut out),
+        Zstd => match std.zstd.checked_level(3) {
+            Some(lvl) => {
+                std.zstd.encode(mut out, clone(data), lvl)
+                Ok(())
+            },
+            None => Error(CompressionFailed),
+        },
+    }
+    if let Error(e) = res {
+        list.truncate(mut out, start)
+        return Error(e)
+    }
+    Ok(())
+}
+
+pub fn decompress_payload(
+    codec: Compression,
+    data: View[Bytes],
+    max_output: u64,
+    mut out: Bytes,
+) -> Result[(), WireError] {
+    let start = list.len(out)
+    match codec {
+        None => {
+            if list.len(data) > max_output {
+                return Error(OutputLimit)
+            }
+            list.append(mut out, data)
+            Ok(())
+        },
+        Gzip => match std.flate.decode(mut out, std.flate.Gzip, clone(data), max_output) {
+            Ok(()) => Ok(()),
+            Error(std.flate.Data(std.flate.TooLarge)) => {
+                list.truncate(mut out, start)
+                Error(OutputLimit)
+            },
+            Error(
+                std.flate.Data(
+                    std.flate.Truncated
+                        | std.flate.Corrupt(..)
+                        | std.flate.Header
+                        | std.flate.Checksum
+                        | std.flate.TrailingData(..),
+                ),
+            ) => {
+                list.truncate(mut out, start)
+                Error(CompressionFailed)
+            },
+        },
+        Snappy => decompress_snappy_kafka(data, max_output, mut out),
+        Lz4 => decompress_lz4_frame(data, max_output, mut out),
+        Zstd => match std.zstd.decode(mut out, clone(data), max_output, 8388608) {
+            Ok(()) => Ok(()),
+            Error(std.zstd.Data(std.zstd.TooLarge | std.zstd.WindowTooLarge(..))) => {
+                list.truncate(mut out, start)
+                Error(OutputLimit)
+            },
+            Error(
+                std.zstd.Data(
+                    std.zstd.Truncated
+                        | std.zstd.BadMagic
+                        | std.zstd.ReservedBit
+                        | std.zstd.Corrupt
+                        | std.zstd.BlockOversize
+                        | std.zstd.Checksum
+                        | std.zstd.ContentSize
+                        | std.zstd.TrailingData(..),
+                ),
+            ) => {
+                list.truncate(mut out, start)
+                Error(CompressionFailed)
+            },
+        },
+    }
+}
+
+pub fn compression_code(codec: Compression) -> i16 noalloc {
+    match codec {
+        None => 0i16,
+        Gzip => 1i16,
+        Snappy => 2i16,
+        Lz4 => 3i16,
+        Zstd => 4i16,
+    }
+}
+
+pub fn compression_from_code(code: u8) -> Result[Compression, WireError] noalloc {
+    if code == 0 {
+        Ok(None)
+    } else if code == 1 {
+        Ok(Gzip)
+    } else if code == 2 {
+        Ok(Snappy)
+    } else if code == 3 {
+        Ok(Lz4)
+    } else if code == 4 {
+        Ok(Zstd)
+    } else {
+        Error(UnsupportedCompression(code))
+    }
+}

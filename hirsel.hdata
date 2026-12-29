@@ -1,0 +1,60 @@
+pkg_v1.Package(
+    name: "hirsel.ai/kafka",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    description: Some(
+        "Single-host Kafka v2 wire-protocol client with Apache Avro 1.12 binary codec, schema evolution, and Confluent Schema Registry framing.",
+    ),
+    topics: Some(["kafka", "avro", "schema-registry", "streaming", "scram"]),
+    charge: ChargeV1,
+    sources: [
+        ("avro_schema.hirsel", "avro"),
+        ("avro_codec.hirsel", "avro"),
+        ("registry.hirsel", "registry"),
+        ("compress.hirsel", "wire"),
+        ("scram.hirsel", "wire"),
+        ("wire.hirsel", "wire"),
+        ("kafka.hirsel", "kafka"),
+    ],
+    dependencies: [
+        (
+            "lz4",
+            Published(
+                package: "hirsel.ai/lz4",
+                major: 1,
+                root: "sha256:39c83d398231e95712c033a0f8da8b12b34b2310a8d01b12f1e84b2a1ef232ca",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/formats",
+                    rev: "8e3d5e65bfd6cf6a3f0ed71ee81df6be3fdfe1c3",
+                    dir: Some("packages/lz4"),
+                ),
+                authority: [],
+            ),
+        ),
+        (
+            "snappy",
+            Published(
+                package: "hirsel.ai/snappy",
+                major: 1,
+                root: "sha256:206eb7361852b24c4cfa56469c379521ff029aad86f21e2dd6a2689b1a32ea05",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/formats",
+                    rev: "8e3d5e65bfd6cf6a3f0ed71ee81df6be3fdfe1c3",
+                    dir: Some("packages/snappy"),
+                ),
+                authority: [],
+            ),
+        ),
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+    tests: Some(Tests(
+        sources: [
+            ("tests/avro_laws.hirsel", "avro_laws"),
+            ("tests/wire_laws.hirsel", "wire_laws"),
+            ("tests/client_laws.hirsel", "client_laws"),
+        ],
+        root_limit: Some(134217728),
+        grants: [Tasks],
+        runs: [],
+    )),
+)

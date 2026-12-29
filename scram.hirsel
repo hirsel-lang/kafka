@@ -1,0 +1,340 @@
+pub type ScramAlg: key = Scram256 | Scram512
+
+pub type ScramError: key =
+    BadMessage
+    | NonceMismatch
+    | IterationsOutOfBounds
+    | BadServerSignature
+    | SecretDenied
+
+pub type ScramState {
+    alg: ScramAlg,
+    client_nonce: String,
+    client_first_bare: String,
+    server_signature: Bytes
+}
+
+pub fn scram_mechanism_name(alg: ScramAlg) -> String {
+    match alg {
+        Scram256 => "SCRAM-SHA-256",
+        Scram512 => "SCRAM-SHA-512",
+    }
+}
+
+pub fn sasl_plain_payload(username: String, password: View[Bytes]) -> Bytes {
+    let ub = string.as_bytes(username)
+    let mut out: Bytes = list.with_capacity(2 + list.len(ub) + list.len(password))
+    list.push(mut out, 0u8)
+    list.append(mut out, ub)
+    list.push(mut out, 0u8)
+    list.append(mut out, password)
+    take out
+}
+
+fn escape_scram_username(name: String) -> String {
+    let b = string.as_bytes(name)
+    let mut out = string.new()
+    for i in 0u64 .. list.len(b) {
+        let ch = b[i]
+        if ch == b'=' {
+            string.push(mut out, "=3D")
+        } else if ch == b',' {
+            string.push(mut out, "=2C")
+        } else {
+            let mut one: Bytes = [ch]
+            if let Ok(s) = string.from_utf8(take one) {
+                string.push(mut out, s)
+            }
+        }
+    }
+    take out
+}
+
+pub fn scram_generate_nonce(rand: Random) -> String {
+    let mut raw: Bytes = list.with_capacity(24)
+    host.random(rand, mut raw)
+    let mut out = string.new()
+    std.base64.encode(mut out, raw)
+    take out
+}
+
+pub fn scram_client_first(alg: ScramAlg, username: String, nonce: String) -> (ScramState, Bytes) {
+    let escaped = escape_scram_username(username)
+    let bare = "n=\(escaped),r=\(nonce)"
+    let msg = "n,,\(bare)"
+    let st = ScramState(
+        alg: alg,
+        client_nonce: clone(nonce),
+        client_first_bare: bare,
+        server_signature: list.new(),
+    )
+    (take st, string.into_bytes(take msg))
+}
+
+fn parse_server_first(msg: View[Bytes]) -> Result[(String, Bytes, u32, String), ScramError] {
+    if let Error(_) = std.utf8.validate(msg) {
+        return Error(BadMessage)
+    }
+    let Ok(text) = string.from_utf8(clone(msg)) else {
+        return Error(BadMessage)
+    }
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    let mut nonce: Option[String] = None
+    let mut salt: Option[Bytes] = None
+    let mut iters: Option[u32] = None
+    let mut pos = 0u64
+    while pos < n {
+        let mut end = pos
+        while end < n && b[end] != b',' {
+            end += 1
+        }
+        if end - pos < 2 || b[pos + 1] != b'=' {
+            return Error(BadMessage)
+        }
+        let attr = b[pos]
+        let val_slice = list.slice(b, pos + 2, end)
+        if attr == b'r' {
+            if option.is_some(nonce) {
+                return Error(BadMessage)
+            }
+            let Ok(v) = string.from_utf8(clone(val_slice)) else {
+                return Error(BadMessage)
+            }
+            nonce = Some(take v)
+        } else if attr == b's' {
+            if option.is_some(salt) {
+                return Error(BadMessage)
+            }
+            let mut decoded: Bytes = list.new()
+            if !std.base64.decode(mut decoded, clone(val_slice)) {
+                return Error(BadMessage)
+            }
+            salt = Some(take decoded)
+        } else if attr == b'i' {
+            if option.is_some(iters) {
+                return Error(BadMessage)
+            }
+            let Ok(vs) = string.from_utf8(clone(val_slice)) else {
+                return Error(BadMessage)
+            }
+            let Ok(parsed) = int.parse::[u32](vs) else {
+                return Error(BadMessage)
+            }
+            iters = Some(parsed)
+        }
+        pos = if end < n {
+            end + 1
+        } else {
+            n
+        }
+    }
+    let (Some(r), Some(s), Some(i)) = (take nonce, take salt, iters) else {
+        return Error(BadMessage)
+    }
+    Ok((take r, take s, i, take text))
+}
+
+fn starts_with_bytes(haystack: View[Bytes], prefix: View[Bytes]) -> bool noalloc {
+    let pn = list.len(prefix)
+    if list.len(haystack) < pn {
+        return false
+    }
+    for i in 0u64 .. pn {
+        if haystack[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn inline32_to_bytes(arr: Inline[u8, 32]) -> Bytes {
+    let mut out: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        list.push(mut out, arr[i])
+    }
+    take out
+}
+
+fn inline64_to_bytes(arr: Inline[u8, 64]) -> Bytes {
+    let mut out: Bytes = list.with_capacity(64)
+    for i in 0u64 .. 64 {
+        list.push(mut out, arr[i])
+    }
+    take out
+}
+
+fn hmac_bytes(alg: ScramAlg, key: View[Bytes], data: View[Bytes]) -> Bytes {
+    match alg {
+        Scram256 => inline32_to_bytes(std.hmac.sha256(clone(key), clone(data))),
+        Scram512 => inline64_to_bytes(std.hmac.sha512(clone(key), clone(data))),
+    }
+}
+
+fn hash_bytes(alg: ScramAlg, data: View[Bytes]) -> Bytes {
+    match alg {
+        Scram256 => inline32_to_bytes(std.sha256.hash(clone(data))),
+        Scram512 => inline64_to_bytes(std.sha512.hash(clone(data))),
+    }
+}
+
+fn pbkdf2_bytes(alg: ScramAlg, password: View[Bytes], salt: View[Bytes], iterations: u32) -> Bytes {
+    let mut salt1 = clone(salt)
+    list.put_word_be(mut salt1, 1u32)
+    let mut u = hmac_bytes(alg, password, view salt1)
+    let mut acc = clone(u)
+    let dlen = list.len(acc)
+    for _ in 1u32 .. iterations {
+        u = hmac_bytes(alg, password, view u)
+        for i in 0u64 .. dlen {
+            acc[i] ^= u[i]
+        }
+    }
+    take acc
+}
+
+fn pbkdf2_secret(
+    alg: ScramAlg,
+    password: Secret[Bytes],
+    salt: View[Bytes],
+    iterations: u32,
+) -> Result[Bytes, ScramError] {
+    let mut salt1 = clone(salt)
+    list.put_word_be(mut salt1, 1u32)
+    let mut u = match alg {
+        Scram256 => match secret.hmac_sha256(password, salt1) {
+            Ok(tag) => inline32_to_bytes(tag),
+            Error(Denied) => return Error(SecretDenied),
+        },
+        Scram512 => match secret.hmac_sha512(password, salt1) {
+            Ok(tag) => inline64_to_bytes(tag),
+            Error(Denied) => return Error(SecretDenied),
+        },
+    }
+    let mut acc = clone(u)
+    let dlen = list.len(acc)
+    for _ in 1u32 .. iterations {
+        u = match alg {
+            Scram256 => match secret.hmac_sha256(password, u) {
+                Ok(tag) => inline32_to_bytes(tag),
+                Error(Denied) => return Error(SecretDenied),
+            },
+            Scram512 => match secret.hmac_sha512(password, u) {
+                Ok(tag) => inline64_to_bytes(tag),
+                Error(Denied) => return Error(SecretDenied),
+            },
+        }
+        for i in 0u64 .. dlen {
+            acc[i] ^= u[i]
+        }
+    }
+    Ok(take acc)
+}
+
+fn finish_scram_final(
+    mut st: ScramState,
+    salted_password: Bytes,
+    server_nonce: String,
+    server_first_text: String,
+) -> Bytes {
+    let client_final_without_proof = "c=biws,r=\(server_nonce)"
+    let auth_message = "\(st.client_first_bare),\(server_first_text),\(client_final_without_proof)"
+    let auth_bytes = string.as_bytes(auth_message)
+    let client_key = hmac_bytes(st.alg, view salted_password, b"Client Key")
+    let stored_key = hash_bytes(st.alg, view client_key)
+    let client_sig = hmac_bytes(st.alg, view stored_key, auth_bytes)
+    let mut proof = clone(client_key)
+    for i in 0u64 .. list.len(proof) {
+        proof[i] ^= client_sig[i]
+    }
+    let server_key = hmac_bytes(st.alg, view salted_password, b"Server Key")
+    st.server_signature = hmac_bytes(st.alg, view server_key, auth_bytes)
+    let mut out = "\(client_final_without_proof),p="
+    std.base64.encode(mut out, proof)
+    string.into_bytes(take out)
+}
+
+pub fn scram_client_final_bytes(
+    mut st: ScramState,
+    password: View[Bytes],
+    server_first: View[Bytes],
+    min_iter: u32,
+    max_iter: u32,
+) -> Result[Bytes, ScramError] {
+    let (server_nonce, salt, iters, sf_text) = parse_server_first(server_first)?
+    if iters < min_iter || iters > max_iter {
+        return Error(IterationsOutOfBounds)
+    }
+    if !starts_with_bytes(string.as_bytes(server_nonce), string.as_bytes(st.client_nonce))
+        || string.byte_len(server_nonce) <= string.byte_len(st.client_nonce) {
+        return Error(NonceMismatch)
+    }
+    let salted = pbkdf2_bytes(st.alg, password, view salt, iters)
+    Ok(finish_scram_final(mut st, salted, server_nonce, sf_text))
+}
+
+pub fn scram_client_final_secret(
+    mut st: ScramState,
+    password: Secret[Bytes],
+    server_first: View[Bytes],
+    min_iter: u32,
+    max_iter: u32,
+) -> Result[Bytes, ScramError] {
+    let (server_nonce, salt, iters, sf_text) = parse_server_first(server_first)?
+    if iters < min_iter || iters > max_iter {
+        return Error(IterationsOutOfBounds)
+    }
+    if !starts_with_bytes(string.as_bytes(server_nonce), string.as_bytes(st.client_nonce))
+        || string.byte_len(server_nonce) <= string.byte_len(st.client_nonce) {
+        return Error(NonceMismatch)
+    }
+    let salted = pbkdf2_secret(st.alg, password, view salt, iters)?
+    Ok(finish_scram_final(mut st, salted, server_nonce, sf_text))
+}
+
+pub fn scram_verify_server_final(
+    st: ScramState,
+    server_final: View[Bytes],
+) -> Result[(), ScramError] {
+    if list.len(server_final) < 2 {
+        return Error(BadMessage)
+    }
+    let mut verified: Option[Bytes] = None
+    let n = list.len(server_final)
+    let mut pos = 0u64
+    while pos < n {
+        let mut end = pos
+        while end < n && server_final[end] != b',' {
+            end += 1
+        }
+        if end - pos < 2 || server_final[pos + 1] != b'=' {
+            return Error(BadMessage)
+        }
+        let attr = server_final[pos]
+        let val = list.slice(server_final, pos + 2, end)
+        if attr == b'e' {
+            return Error(BadServerSignature)
+        } else if attr == b'v' {
+            if option.is_some(verified) {
+                return Error(BadMessage)
+            }
+            let mut decoded: Bytes = list.new()
+            if !std.base64.decode(mut decoded, clone(val)) {
+                return Error(BadServerSignature)
+            }
+            verified = Some(take decoded)
+        }
+        pos = if end < n {
+            end + 1
+        } else {
+            n
+        }
+    }
+    let Some(got) = take verified else {
+        return Error(BadServerSignature)
+    }
+    if !std.hmac.equal(got, st.server_signature) {
+        return Error(BadServerSignature)
+    }
+    Ok(())
+}

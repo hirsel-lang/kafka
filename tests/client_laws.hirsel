@@ -1,0 +1,975 @@
+fn drive_clock(take input: std.sim.world.World) waits {
+    let mut world = take input
+    std.sim.world.run(mut world)
+}
+
+fn serve_sim_net(tasks: Tasks, network: Net, clock: Clock, take port: Served[NetOp]) waits {
+    let link = std
+        .sim
+        .net
+        .new(std.sim.net.Config(queue_bytes: 524288, fragment_bytes: 16384, latency_ns: 1))
+    let mut plan = std.sim.world.plan(11)
+    let _ = std.sim.net.serve(tasks, network, link, mut plan, clock, take port)
+}
+
+type BrokerReq {
+    api_key: i16,
+    api_version: i16,
+    corr_id: i32,
+    body: Bytes
+}
+
+fn is_req_header_v2(api_key: i16, api_version: i16) -> bool noalloc {
+    if api_key == wire.API_API_VERSIONS {
+        api_version >= 3
+    } else if api_key == wire.API_SASL_AUTHENTICATE {
+        api_version >= 2
+    } else if api_key == wire.API_METADATA {
+        api_version >= 9
+    } else if api_key == wire.API_INIT_PRODUCER_ID {
+        api_version >= 2
+    } else if api_key == wire.API_PRODUCE {
+        api_version >= 9
+    } else if api_key == wire.API_FETCH {
+        api_version >= 12
+    } else if api_key == wire.API_LIST_OFFSETS {
+        api_version >= 6
+    } else if api_key == wire.API_FIND_COORDINATOR {
+        api_version >= 3
+    } else if api_key == wire.API_OFFSET_COMMIT {
+        api_version >= 8
+    } else if api_key == wire.API_OFFSET_FETCH {
+        api_version >= 6
+    } else {
+        false
+    }
+}
+
+fn recv_broker_req(mut rx: ReadHalf) -> Result[BrokerReq, ()] waits {
+    let mut lbuf: Bytes = list.with_capacity(4)
+    let Ok(std.net.Complete) = std.net.read_exact_to(mut rx, mut lbuf, 4, Never) else {
+        return Error(())
+    }
+    let mut lp = 0u64
+    let Ok(flen) = wire.read_i32(view lbuf, mut lp) else {
+        return Error(())
+    }
+    if flen < 8 {
+        return Error(())
+    }
+    let ulen: u64 = int.widen(int.truncate::[i32, u32](flen))
+    let mut frame: Bytes = list.with_capacity(ulen)
+    let Ok(std.net.Complete) = std.net.read_exact_to(mut rx, mut frame, ulen, Never) else {
+        return Error(())
+    }
+    let mut pos = 0u64
+    let Ok(api_key) = wire.read_i16(view frame, mut pos) else {
+        return Error(())
+    }
+    let Ok(api_version) = wire.read_i16(view frame, mut pos) else {
+        return Error(())
+    }
+    let Ok(corr_id) = wire.read_i32(view frame, mut pos) else {
+        return Error(())
+    }
+    let Ok(_) = wire.read_nullable_string(view frame, mut pos) else {
+        return Error(())
+    }
+    if is_req_header_v2(api_key, api_version) {
+        let Ok(()) = wire.skip_tags(view frame, mut pos) else {
+            return Error(())
+        }
+    }
+    let body = clone(list.slice(frame, pos, list.len(frame)))
+    Ok(BrokerReq(api_key: api_key, api_version: api_version, corr_id: corr_id, body: take body))
+}
+
+fn send_broker_resp(
+    mut tx: WriteHalf,
+    corr_id: i32,
+    flex_header: bool,
+    body: View[Bytes],
+) -> Result[(), ()] waits {
+    let hlen: u64 = 4u64
+        + (
+            if flex_header {
+                1u64
+            } else {
+                0u64
+            }
+        )
+    let flen = hlen + list.len(body)
+    let mut out: Bytes = list.with_capacity(4 + flen)
+    wire.put_i32(mut out, int.truncate::[u64, i32](flen))
+    wire.put_i32(mut out, corr_id)
+    if flex_header {
+        wire.put_empty_tags(mut out)
+    }
+    list.append(mut out, body)
+    match std.net.send_all(mut tx, out, b"", Never) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(()),
+    }
+}
+
+fn build_api_versions_v0_body() -> Bytes {
+    let apis: List[
+        (i16, i16, i16),
+    ] = [
+        (wire.API_PRODUCE, 7i16, 8i16),
+        (wire.API_FETCH, 7i16, 11i16),
+        (wire.API_LIST_OFFSETS, 2i16, 5i16),
+        (wire.API_METADATA, 4i16, 8i16),
+        (wire.API_OFFSET_COMMIT, 5i16, 7i16),
+        (wire.API_OFFSET_FETCH, 2i16, 5i16),
+        (wire.API_FIND_COORDINATOR, 1i16, 2i16),
+        (wire.API_SASL_HANDSHAKE, 1i16, 1i16),
+        (wire.API_API_VERSIONS, 0i16, 0i16),
+        (wire.API_INIT_PRODUCER_ID, 0i16, 1i16),
+        (wire.API_SASL_AUTHENTICATE, 0i16, 1i16),
+    ]
+    let mut body: Bytes = list.new()
+    wire.put_i16(mut body, wire.ERR_NONE)
+    wire.put_i32(mut body, int.truncate::[u64, i32](list.len(apis)))
+    for i in 0u64 .. list.len(apis) {
+        wire.put_i16(mut body, apis[i].0)
+        wire.put_i16(mut body, apis[i].1)
+        wire.put_i16(mut body, apis[i].2)
+    }
+    take body
+}
+
+fn build_api_versions_v3_body() -> Bytes {
+    let apis: List[
+        (i16, i16, i16),
+    ] = [
+        (wire.API_PRODUCE, 7i16, 9i16),
+        (wire.API_FETCH, 7i16, 12i16),
+        (wire.API_LIST_OFFSETS, 2i16, 6i16),
+        (wire.API_METADATA, 4i16, 9i16),
+        (wire.API_OFFSET_COMMIT, 5i16, 8i16),
+        (wire.API_OFFSET_FETCH, 2i16, 7i16),
+        (wire.API_FIND_COORDINATOR, 1i16, 3i16),
+        (wire.API_SASL_HANDSHAKE, 1i16, 1i16),
+        (wire.API_API_VERSIONS, 0i16, 3i16),
+        (wire.API_INIT_PRODUCER_ID, 0i16, 4i16),
+        (wire.API_SASL_AUTHENTICATE, 0i16, 2i16),
+    ]
+    let mut body: Bytes = list.new()
+    wire.put_i16(mut body, wire.ERR_NONE)
+    wire.put_uvarint(mut body, list.len(apis) + 1)
+    for i in 0u64 .. list.len(apis) {
+        wire.put_i16(mut body, apis[i].0)
+        wire.put_i16(mut body, apis[i].1)
+        wire.put_i16(mut body, apis[i].2)
+        wire.put_empty_tags(mut body)
+    }
+    wire.put_i32(mut body, 0i32)
+    wire.put_empty_tags(mut body)
+    take body
+}
+
+fn build_metadata_body(version: i16, p1: u16, p2: u16, orders_leader: i32) -> Bytes {
+    let flex = version >= 9
+    let mut body: Bytes = list.new()
+    wire.put_i32(mut body, 0i32)
+    if flex {
+        wire.put_uvarint(mut body, 3)
+    } else {
+        wire.put_i32(mut body, 2i32)
+    }
+    wire.put_i32(mut body, 1i32)
+    if flex {
+        wire.put_compact_string(mut body, "127.0.0.1")
+    } else {
+        wire.put_string(mut body, "127.0.0.1")
+    }
+    wire.put_i32(mut body, int.widen(p1))
+    if flex {
+        wire.put_compact_nullable_string(mut body, None)
+        wire.put_empty_tags(mut body)
+    } else {
+        wire.put_nullable_string(mut body, None)
+    }
+    wire.put_i32(mut body, 2i32)
+    if flex {
+        wire.put_compact_string(mut body, "127.0.0.1")
+    } else {
+        wire.put_string(mut body, "127.0.0.1")
+    }
+    wire.put_i32(mut body, int.widen(p2))
+    if flex {
+        wire.put_compact_nullable_string(mut body, None)
+        wire.put_empty_tags(mut body)
+    } else {
+        wire.put_nullable_string(mut body, None)
+    }
+    if flex {
+        wire.put_compact_nullable_string(mut body, Some("sim-cluster"))
+    } else {
+        wire.put_nullable_string(mut body, Some("sim-cluster"))
+    }
+    wire.put_i32(mut body, 1i32)
+    if flex {
+        wire.put_uvarint(mut body, 2)
+    } else {
+        wire.put_i32(mut body, 1i32)
+    }
+    wire.put_i16(mut body, wire.ERR_NONE)
+    if flex {
+        wire.put_compact_string(mut body, "orders")
+    } else {
+        wire.put_string(mut body, "orders")
+    }
+    wire.put_i8(mut body, 0i8)
+    if flex {
+        wire.put_uvarint(mut body, 2)
+    } else {
+        wire.put_i32(mut body, 1i32)
+    }
+    wire.put_i16(mut body, wire.ERR_NONE)
+    wire.put_i32(mut body, 0i32)
+    wire.put_i32(mut body, orders_leader)
+    wire.put_i32(mut body, 1i32)
+    if flex {
+        wire.put_uvarint(mut body, 1)
+        wire.put_uvarint(mut body, 1)
+        wire.put_uvarint(mut body, 1)
+        wire.put_empty_tags(mut body)
+    } else {
+        wire.put_i32(mut body, 0i32)
+        wire.put_i32(mut body, 0i32)
+        wire.put_i32(mut body, 0i32)
+    }
+    wire.put_i32(mut body, 0i32)
+    if flex {
+        wire.put_empty_tags(mut body)
+    }
+    wire.put_i32(mut body, 0i32)
+    if flex {
+        wire.put_empty_tags(mut body)
+    }
+    take body
+}
+
+fn build_produce_resp_body(
+    version: i16,
+    topic: String,
+    part: i32,
+    err: i16,
+    base_off: i64,
+) -> Bytes {
+    let flex = version >= 9
+    let mut body: Bytes = list.new()
+    if flex {
+        wire.put_uvarint(mut body, 2)
+        wire.put_compact_string(mut body, topic)
+        wire.put_uvarint(mut body, 2)
+    } else {
+        wire.put_i32(mut body, 1i32)
+        wire.put_string(mut body, topic)
+        wire.put_i32(mut body, 1i32)
+    }
+    wire.put_i32(mut body, part)
+    wire.put_i16(mut body, err)
+    wire.put_i64(mut body, base_off)
+    wire.put_i64(mut body, -1i64)
+    wire.put_i64(mut body, 0i64)
+    if version >= 8 {
+        if flex {
+            wire.put_uvarint(mut body, 1)
+            wire.put_compact_nullable_string(mut body, None)
+        } else {
+            wire.put_i32(mut body, 0i32)
+            wire.put_nullable_string(mut body, None)
+        }
+    }
+    if flex {
+        wire.put_empty_tags(mut body)
+        wire.put_empty_tags(mut body)
+    }
+    wire.put_i32(mut body, 0i32)
+    if flex {
+        wire.put_empty_tags(mut body)
+    }
+    take body
+}
+
+fn extract_produce_batch(version: i16, body: View[Bytes]) -> wire.RecordBatch {
+    let flex = version >= 9
+    let mut pos = 0u64
+    let _ = if flex {
+        result.unwrap(wire.read_compact_nullable_string(body, mut pos))
+    } else {
+        result.unwrap(wire.read_nullable_string(body, mut pos))
+    }
+    let _acks = result.unwrap(wire.read_i16(body, mut pos))
+    let _timeout = result.unwrap(wire.read_i32(body, mut pos))
+    let _tcount = if flex {
+        result.unwrap(wire.read_compact_array_len(body, mut pos))
+    } else {
+        result.unwrap(wire.read_array_len(body, mut pos))
+    }
+    let _tname = if flex {
+        result.unwrap(wire.read_compact_string(body, mut pos))
+    } else {
+        result.unwrap(wire.read_string(body, mut pos))
+    }
+    let _pcount = if flex {
+        result.unwrap(wire.read_compact_array_len(body, mut pos))
+    } else {
+        result.unwrap(wire.read_array_len(body, mut pos))
+    }
+    let _part = result.unwrap(wire.read_i32(body, mut pos))
+    let raw_opt = if flex {
+        result.unwrap(wire.read_compact_nullable_bytes(body, mut pos))
+    } else {
+        result.unwrap(wire.read_nullable_bytes(body, mut pos))
+    }
+    let Some(raw) = take raw_opt else {
+        assert(false)
+        return wire.RecordBatch(
+            base_offset: 0,
+            partition_leader_epoch: 0,
+            compression: wire.None,
+            is_control: false,
+            base_timestamp: 0,
+            max_timestamp: 0,
+            producer_id: -1,
+            producer_epoch: -1,
+            base_sequence: -1,
+            records: [],
+        )
+    }
+    let batches = result.unwrap(wire.decode_record_batches(view raw, 1048576, false))
+    assert(list.len(batches) == 1)
+    clone(batches[0])
+}
+
+fn broker1_task(take listener: Listener, p1: u16, p2: u16) waits {
+    let mut l = take listener
+    let (take sock, _) = result.unwrap(host.accept(mut l, Never))
+    let (mut rx, mut tx) = net.split(take sock)
+    let mut leader: i32 = 1
+    let mut saw_v3_downgrade = false
+    loop {
+        let Ok(req) = recv_broker_req(mut rx) else {
+            break
+        }
+        if req.api_key == wire.API_API_VERSIONS {
+            if req.api_version == 3 {
+                saw_v3_downgrade = true
+                let mut err_body: Bytes = list.new()
+                wire.put_i16(mut err_body, wire.ERR_UNSUPPORTED_VERSION)
+                wire.put_i32(mut err_body, 0i32)
+                result.unwrap(send_broker_resp(mut tx, req.corr_id, false, view err_body))
+            } else {
+                let body = build_api_versions_v0_body()
+                result.unwrap(send_broker_resp(mut tx, req.corr_id, false, view body))
+            }
+        } else if req.api_key == wire.API_METADATA {
+            let body = build_metadata_body(req.api_version, p1, p2, leader)
+            result.unwrap(send_broker_resp(mut tx, req.corr_id, req.api_version >= 9, view body))
+        } else if req.api_key == wire.API_INIT_PRODUCER_ID {
+            let mut body: Bytes = list.new()
+            wire.put_i32(mut body, 0i32)
+            wire.put_i16(mut body, wire.ERR_NONE)
+            wire.put_i64(mut body, 777i64)
+            wire.put_i16(mut body, 2i16)
+            result.unwrap(send_broker_resp(mut tx, req.corr_id, req.api_version >= 2, view body))
+        } else if req.api_key == wire.API_PRODUCE {
+            leader = 2i32
+            let body = build_produce_resp_body(
+                req.api_version,
+                "orders",
+                0i32,
+                wire.ERR_NOT_LEADER_OR_FOLLOWER,
+                -1i64,
+            )
+            result.unwrap(send_broker_resp(mut tx, req.corr_id, req.api_version >= 9, view body))
+        } else if req.api_key == wire.API_FIND_COORDINATOR {
+            let flex = req.api_version >= 3
+            let mut body: Bytes = list.new()
+            wire.put_i32(mut body, 0i32)
+            wire.put_i16(mut body, wire.ERR_NONE)
+            if flex {
+                wire.put_compact_nullable_string(mut body, None)
+            } else {
+                wire.put_nullable_string(mut body, None)
+            }
+            wire.put_i32(mut body, 2i32)
+            if flex {
+                wire.put_compact_string(mut body, "127.0.0.1")
+            } else {
+                wire.put_string(mut body, "127.0.0.1")
+            }
+            wire.put_i32(mut body, int.widen(p2))
+            if flex {
+                wire.put_empty_tags(mut body)
+            }
+            result.unwrap(send_broker_resp(mut tx, req.corr_id, flex, view body))
+        }
+    }
+    assert(saw_v3_downgrade)
+}
+
+fn broker2_task(take listener: Listener, p1: u16, p2: u16) waits {
+    let mut l = take listener
+    let mut stored_batches: Bytes = list.new()
+    let mut next_offset: i64 = 10
+    let mut committed_offset: i64 = -1
+    let mut dropped_once = false
+    let mut produce_acks = 0u32
+    let mut done_all = false
+    while !done_all {
+        let Ok((take sock, _)) = host.accept(mut l, Never) else {
+            break
+        }
+        let (mut rx, mut tx) = net.split(take sock)
+        loop {
+            let Ok(req) = recv_broker_req(mut rx) else {
+                break
+            }
+            if req.api_key == wire.API_API_VERSIONS {
+                let body = build_api_versions_v3_body()
+                result.unwrap(send_broker_resp(mut tx, req.corr_id, false, view body))
+            } else if req.api_key == wire.API_METADATA {
+                let body = build_metadata_body(req.api_version, p1, p2, 2i32)
+                result
+                    .unwrap(send_broker_resp(mut tx, req.corr_id, req.api_version >= 9, view body))
+            } else if req.api_key == wire.API_PRODUCE {
+                let batch = extract_produce_batch(req.api_version, view req.body)
+                assert(batch.producer_id == 777i64)
+                assert(batch.producer_epoch == 2i16)
+                if !dropped_once {
+                    assert(batch.base_sequence == 0i32)
+                    dropped_once = true
+                    break
+                }
+                if produce_acks == 0 {
+                    assert(batch.base_sequence == 0i32)
+                    assert(list.len(batch.records) == 2)
+                } else {
+                    assert(batch.base_sequence == 2i32)
+                    assert(list.len(batch.records) == 1)
+                }
+                let assigned_base = next_offset
+                let () = result
+                    .unwrap(wire.encode_record_batch(
+                    assigned_base,
+                    batch.compression,
+                    batch.producer_id,
+                    batch.producer_epoch,
+                    batch.base_sequence,
+                    batch.base_timestamp,
+                    view batch.records,
+                    mut stored_batches,
+                ))
+                next_offset += int.truncate::[u64, i64](list.len(batch.records))
+                produce_acks += 1
+                let body = build_produce_resp_body(
+                    req.api_version,
+                    "orders",
+                    0i32,
+                    wire.ERR_NONE,
+                    assigned_base,
+                )
+                result
+                    .unwrap(send_broker_resp(mut tx, req.corr_id, req.api_version >= 9, view body))
+            } else if req.api_key == wire.API_LIST_OFFSETS {
+                let flex = req.api_version >= 6
+                let mut body: Bytes = list.new()
+                wire.put_i32(mut body, 0i32)
+                if flex {
+                    wire.put_uvarint(mut body, 2)
+                    wire.put_compact_string(mut body, "orders")
+                    wire.put_uvarint(mut body, 2)
+                } else {
+                    wire.put_i32(mut body, 1i32)
+                    wire.put_string(mut body, "orders")
+                    wire.put_i32(mut body, 1i32)
+                }
+                wire.put_i32(mut body, 0i32)
+                wire.put_i16(mut body, wire.ERR_NONE)
+                wire.put_i64(mut body, -1i64)
+                wire.put_i64(mut body, next_offset)
+                wire.put_i32(mut body, 1i32)
+                if flex {
+                    wire.put_empty_tags(mut body)
+                    wire.put_empty_tags(mut body)
+                    wire.put_empty_tags(mut body)
+                }
+                result.unwrap(send_broker_resp(mut tx, req.corr_id, flex, view body))
+            } else if req.api_key == wire.API_FETCH {
+                let flex = req.api_version >= 12
+                let mut body: Bytes = list.new()
+                wire.put_i32(mut body, 0i32)
+                wire.put_i16(mut body, wire.ERR_NONE)
+                wire.put_i32(mut body, 0i32)
+                if flex {
+                    wire.put_uvarint(mut body, 2)
+                    wire.put_compact_string(mut body, "orders")
+                    wire.put_uvarint(mut body, 2)
+                } else {
+                    wire.put_i32(mut body, 1i32)
+                    wire.put_string(mut body, "orders")
+                    wire.put_i32(mut body, 1i32)
+                }
+                wire.put_i32(mut body, 0i32)
+                wire.put_i16(mut body, wire.ERR_NONE)
+                wire.put_i64(mut body, next_offset)
+                wire.put_i64(mut body, next_offset)
+                wire.put_i64(mut body, 10i64)
+                if flex {
+                    wire.put_uvarint(mut body, 1)
+                } else {
+                    wire.put_i32(mut body, 0i32)
+                }
+                wire.put_i32(mut body, -1i32)
+                if flex {
+                    wire.put_compact_nullable_bytes(mut body, Some(view stored_batches))
+                    wire.put_empty_tags(mut body)
+                    wire.put_empty_tags(mut body)
+                    wire.put_empty_tags(mut body)
+                } else {
+                    wire.put_nullable_bytes(mut body, Some(view stored_batches))
+                }
+                result.unwrap(send_broker_resp(mut tx, req.corr_id, flex, view body))
+            } else if req.api_key == wire.API_OFFSET_COMMIT {
+                let flex = req.api_version >= 8
+                let mut rpos = 0u64
+                let _grp = if flex {
+                    result.unwrap(wire.read_compact_string(view req.body, mut rpos))
+                } else {
+                    result.unwrap(wire.read_string(view req.body, mut rpos))
+                }
+                let gen_id = result.unwrap(wire.read_i32(view req.body, mut rpos))
+                let member_id = if flex {
+                    result.unwrap(wire.read_compact_string(view req.body, mut rpos))
+                } else {
+                    result.unwrap(wire.read_string(view req.body, mut rpos))
+                }
+                assert(gen_id == -1i32 && member_id == "")
+                let _inst = if flex {
+                    result.unwrap(wire.read_compact_nullable_string(view req.body, mut rpos))
+                } else {
+                    result.unwrap(wire.read_nullable_string(view req.body, mut rpos))
+                }
+                let _tc = if flex {
+                    result.unwrap(wire.read_compact_array_len(view req.body, mut rpos))
+                } else {
+                    result.unwrap(wire.read_array_len(view req.body, mut rpos))
+                }
+                let _tn = if flex {
+                    result.unwrap(wire.read_compact_string(view req.body, mut rpos))
+                } else {
+                    result.unwrap(wire.read_string(view req.body, mut rpos))
+                }
+                let _pc = if flex {
+                    result.unwrap(wire.read_compact_array_len(view req.body, mut rpos))
+                } else {
+                    result.unwrap(wire.read_array_len(view req.body, mut rpos))
+                }
+                let _pi = result.unwrap(wire.read_i32(view req.body, mut rpos))
+                committed_offset = result.unwrap(wire.read_i64(view req.body, mut rpos))
+                let mut body: Bytes = list.new()
+                wire.put_i32(mut body, 0i32)
+                if flex {
+                    wire.put_uvarint(mut body, 2)
+                    wire.put_compact_string(mut body, "orders")
+                    wire.put_uvarint(mut body, 2)
+                } else {
+                    wire.put_i32(mut body, 1i32)
+                    wire.put_string(mut body, "orders")
+                    wire.put_i32(mut body, 1i32)
+                }
+                wire.put_i32(mut body, 0i32)
+                wire.put_i16(mut body, wire.ERR_NONE)
+                if flex {
+                    wire.put_empty_tags(mut body)
+                    wire.put_empty_tags(mut body)
+                    wire.put_empty_tags(mut body)
+                }
+                result.unwrap(send_broker_resp(mut tx, req.corr_id, flex, view body))
+            } else if req.api_key == wire.API_OFFSET_FETCH {
+                let flex = req.api_version >= 6
+                let mut body: Bytes = list.new()
+                wire.put_i32(mut body, 0i32)
+                if flex {
+                    wire.put_uvarint(mut body, 2)
+                    wire.put_compact_string(mut body, "orders")
+                    wire.put_uvarint(mut body, 2)
+                } else {
+                    wire.put_i32(mut body, 1i32)
+                    wire.put_string(mut body, "orders")
+                    wire.put_i32(mut body, 1i32)
+                }
+                wire.put_i32(mut body, 0i32)
+                wire.put_i64(mut body, committed_offset)
+                wire.put_i32(mut body, -1i32)
+                if flex {
+                    wire.put_compact_nullable_string(mut body, None)
+                } else {
+                    wire.put_nullable_string(mut body, None)
+                }
+                wire.put_i16(mut body, wire.ERR_NONE)
+                if flex {
+                    wire.put_empty_tags(mut body)
+                    wire.put_empty_tags(mut body)
+                }
+                wire.put_i16(mut body, wire.ERR_NONE)
+                if flex {
+                    wire.put_empty_tags(mut body)
+                }
+                result.unwrap(send_broker_resp(mut tx, req.corr_id, flex, view body))
+                if committed_offset >= 0 {
+                    done_all = true
+                }
+            }
+        }
+    }
+    assert(dropped_once && produce_acks == 2)
+}
+
+@test
+fn broker_leader_move_and_idempotent_retry(tasks: Tasks) -> Result[(), ()] waits {
+    let (world, clock) = std.sim.world.new(101, 0, 0)
+    let (network, port) = provide.net(bytes 1048576)
+    let driver = task.spawn(tasks, bytes 262144, take world, drive_clock)
+    let net_srv = task.spawn(tasks, bytes 4194304, tasks, network, clock, take port, serve_sim_net)
+    let (l1, addr1) = result.unwrap(host.listen(network, std.net.localhost(0), 4))
+    let (l2, addr2) = result.unwrap(host.listen(network, std.net.localhost(0), 4))
+    let b1 = task.spawn(tasks, bytes 4194304, take l1, addr1.port, addr2.port, broker1_task)
+    let b2 = task.spawn(tasks, bytes 4194304, take l2, addr1.port, addr2.port, broker2_task)
+
+    let cfg = kafka.ClientConfig(
+        seeds: ["127.0.0.1:\(addr1.port)"],
+        client_id: "hirsel-test",
+        tls: None,
+        sasl: None,
+        max_in_flight: 1,
+        request_timeout_ms: 5000,
+    )
+    let mut client = result.unwrap(kafka.connect(network, clock, provide.random(102), take cfg))
+
+    let batch1: List[
+        kafka.Record,
+    ] = [
+        kafka.Record(
+            topic: "orders",
+            partition: Some(0),
+            key: None,
+            value: None,
+            headers: [("k-null", None), ("k-empty", Some(clone(b"")))],
+            timestamp_ms: 1700000001000i64,
+        ),
+        kafka.Record(
+            topic: "orders",
+            partition: Some(0),
+            key: Some(clone(b"")),
+            value: Some(clone(b"")),
+            headers: [],
+            timestamp_ms: 1700000001050i64,
+        ),
+    ]
+    let acks1 = result.unwrap(kafka.produce(mut client, kafka.AcksAll, kafka.Lz4, batch1, Never))
+    assert(list.len(acks1) == 1)
+    assert(acks1[0].base_offset == 10i64)
+
+    let batch2: List[
+        kafka.Record,
+    ] = [
+        kafka.Record(
+            topic: "orders",
+            partition: Some(0),
+            key: Some(clone(b"k3")),
+            value: Some(clone(b"v3")),
+            headers: [("h", Some(clone(b"val")))],
+            timestamp_ms: 1700000002000i64,
+        ),
+    ]
+    let acks2 = result.unwrap(kafka.produce(mut client, kafka.AcksAll, kafka.Zstd, batch2, Never))
+    assert(list.len(acks2) == 1)
+    assert(acks2[0].base_offset == 12i64)
+
+    let latest = result.unwrap(kafka.list_offsets(mut client, "orders", 0, -1i64, Never))
+    assert(latest == 13i64)
+
+    let fetched = result.unwrap(kafka.fetch(mut client, "orders", 0, 10i64, 65536u32, Never))
+    assert(list.len(fetched) == 3)
+    assert(fetched[0].offset == 10i64)
+    assert(option.is_none(fetched[0].key) && option.is_none(fetched[0].value))
+    assert(fetched[1].offset == 11i64)
+    assert(fetched[1].key == Some(clone(b"")) && fetched[1].value == Some(clone(b"")))
+    assert(fetched[2].offset == 12i64)
+    assert(fetched[2].key == Some(clone(b"k3")) && fetched[2].value == Some(clone(b"v3")))
+
+    let tail_fetched = result.unwrap(kafka.fetch(mut client, "orders", 0, 11i64, 65536u32, Never))
+    assert(list.len(tail_fetched) == 2 && tail_fetched[0].offset == 11i64)
+
+    assert(result.unwrap(kafka.fetch_offset(mut client, "grp-1", "orders", 0, Never)) == None)
+    let () = result.unwrap(kafka.commit_offset(mut client, "grp-1", "orders", 0, 13i64, Never))
+    assert(
+        result.unwrap(kafka.fetch_offset(mut client, "grp-1", "orders", 0, Never)) == Some(13i64),
+    )
+
+    kafka.close(take client)
+    result.unwrap(task.join(take b1))
+    result.unwrap(task.join(take b2))
+    result.unwrap(task.join(take net_srv))
+    result.unwrap(task.join(take driver))
+    Ok(())
+}
+
+fn scram_broker_task(take listener: Listener, port_num: u16, corrupt_sig: bool) waits {
+    let mut l = take listener
+    let (take sock, _) = result.unwrap(host.accept(mut l, Never))
+    let (mut rx, mut tx) = net.split(take sock)
+    let mut authed = false
+    let mut scram_server_sig: Bytes = list.new()
+    loop {
+        let Ok(req) = recv_broker_req(mut rx) else {
+            break
+        }
+        if req.api_key == wire.API_API_VERSIONS {
+            let body = build_api_versions_v3_body()
+            result.unwrap(send_broker_resp(mut tx, req.corr_id, false, view body))
+        } else if req.api_key == wire.API_SASL_HANDSHAKE {
+            let mut pos = 0u64
+            let mech = result.unwrap(wire.read_string(view req.body, mut pos))
+            assert(mech == "SCRAM-SHA-256")
+            let mut body: Bytes = list.new()
+            wire.put_i16(mut body, wire.ERR_NONE)
+            wire.put_i32(mut body, 1i32)
+            wire.put_string(mut body, "SCRAM-SHA-256")
+            result.unwrap(send_broker_resp(mut tx, req.corr_id, false, view body))
+        } else if req.api_key == wire.API_SASL_AUTHENTICATE {
+            let flex = req.api_version >= 2
+            let mut pos = 0u64
+            let msg = if flex {
+                result.unwrap(wire.read_compact_bytes(view req.body, mut pos))
+            } else {
+                result.unwrap(wire.read_bytes(view req.body, mut pos))
+            }
+            if list.len(scram_server_sig) == 0 {
+                let Ok(text) = string.from_utf8(clone(msg)) else {
+                    assert(false)
+                    break
+                }
+                let tb = string.as_bytes(text)
+                let bare = clone(list.slice(tb, 3, list.len(tb)))
+                let Ok(bare_s) = string.from_utf8(take bare) else {
+                    assert(false)
+                    break
+                }
+                let mut r_idx = 0u64
+                for i in 0u64 .. list.len(tb) {
+                    if i + 2 < list.len(tb)
+                        && tb[i] == b','
+                        && tb[i + 1] == b'r'
+                        && tb[i + 2] == b'=' {
+                        r_idx = i + 3
+                        break
+                    }
+                }
+                let Ok(cnonce) = string.from_utf8(clone(list.slice(tb, r_idx, list.len(tb)))) else {
+                    assert(false)
+                    break
+                }
+                let sf = "r=\(cnonce)srv99,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+                let (mut ref_st, _) = wire.scram_client_first(wire.Scram256, "alice", cnonce)
+                let _ = result
+                    .unwrap(wire.scram_client_final_bytes(
+                    mut ref_st,
+                    b"s3cr3t-pass",
+                    string.as_bytes(sf),
+                    4096u32,
+                    100000u32,
+                ))
+                assert(ref_st.client_first_bare == bare_s)
+                scram_server_sig = clone(ref_st.server_signature)
+                let mut body: Bytes = list.new()
+                wire.put_i16(mut body, wire.ERR_NONE)
+                if flex {
+                    wire.put_compact_nullable_string(mut body, None)
+                    wire.put_compact_bytes(mut body, string.as_bytes(sf))
+                } else {
+                    wire.put_nullable_string(mut body, None)
+                    wire.put_bytes(mut body, string.as_bytes(sf))
+                }
+                wire.put_i64(mut body, 0i64)
+                if flex {
+                    wire.put_empty_tags(mut body)
+                }
+                result.unwrap(send_broker_resp(mut tx, req.corr_id, flex, view body))
+            } else {
+                let mut sig = clone(scram_server_sig)
+                if corrupt_sig {
+                    sig[0] ^= 0xffu8
+                }
+                let mut sfinal = "v="
+                std.base64.encode(mut sfinal, sig)
+                authed = true
+                let mut body: Bytes = list.new()
+                wire.put_i16(mut body, wire.ERR_NONE)
+                if flex {
+                    wire.put_compact_nullable_string(mut body, None)
+                    wire.put_compact_bytes(mut body, string.as_bytes(sfinal))
+                } else {
+                    wire.put_nullable_string(mut body, None)
+                    wire.put_bytes(mut body, string.as_bytes(sfinal))
+                }
+                wire.put_i64(mut body, 0i64)
+                if flex {
+                    wire.put_empty_tags(mut body)
+                }
+                result.unwrap(send_broker_resp(mut tx, req.corr_id, flex, view body))
+            }
+        } else if req.api_key == wire.API_METADATA {
+            assert(authed && !corrupt_sig)
+            let body = build_metadata_body(req.api_version, port_num, port_num, 1i32)
+            result.unwrap(send_broker_resp(mut tx, req.corr_id, req.api_version >= 9, view body))
+        }
+    }
+}
+
+@test
+fn broker_scram_auth_and_bad_signature_rejection(tasks: Tasks) -> Result[(), ()] waits {
+    let (world, clock) = std.sim.world.new(201, 0, 0)
+    let (network, port) = provide.net(bytes 1048576)
+    let driver = task.spawn(tasks, bytes 262144, take world, drive_clock)
+    let net_srv = task.spawn(tasks, bytes 4194304, tasks, network, clock, take port, serve_sim_net)
+
+    let (l_ok, addr_ok) = result.unwrap(host.listen(network, std.net.localhost(0), 4))
+    let srv_ok = task.spawn(tasks, bytes 4194304, take l_ok, addr_ok.port, false, scram_broker_task)
+    let pw_ok = result.unwrap(secret.seal(clone(b"s3cr3t-pass"), "mac"))
+    let cfg_ok = kafka.ClientConfig(
+        seeds: ["127.0.0.1:\(addr_ok.port)"],
+        client_id: "scram-ok",
+        tls: None,
+        sasl: Some(kafka.ScramSha256("alice", take pw_ok)),
+        max_in_flight: 1,
+        request_timeout_ms: 5000,
+    )
+    let client_ok = result.unwrap(kafka.connect(network, clock, provide.random(202), take cfg_ok))
+    kafka.close(take client_ok)
+    result.unwrap(task.join(take srv_ok))
+
+    let (l_bad, addr_bad) = result.unwrap(host.listen(network, std.net.localhost(0), 4))
+    let srv_bad = task.spawn(
+        tasks,
+        bytes 4194304,
+        take l_bad,
+        addr_bad.port,
+        true,
+        scram_broker_task,
+    )
+    let pw_bad = result.unwrap(secret.seal(clone(b"s3cr3t-pass"), "mac"))
+    let cfg_bad = kafka.ClientConfig(
+        seeds: ["127.0.0.1:\(addr_bad.port)"],
+        client_id: "scram-bad",
+        tls: None,
+        sasl: Some(kafka.ScramSha256("alice", take pw_bad)),
+        max_in_flight: 1,
+        request_timeout_ms: 5000,
+    )
+    if let Error(
+        kafka.AuthFailed,
+    ) = kafka.connect(network, clock, provide.random(203), take cfg_bad) {} else {
+        assert(false)
+    }
+    result.unwrap(task.join(take srv_bad))
+
+    result.unwrap(task.join(take net_srv))
+    result.unwrap(task.join(take driver))
+    Ok(())
+}
+
+fn seq_error_broker_task(take listener: Listener, port_num: u16) waits {
+    let mut l = take listener
+    let (take sock, _) = result.unwrap(host.accept(mut l, Never))
+    let (mut rx, mut tx) = net.split(take sock)
+    let mut produce_calls = 0u32
+    loop {
+        let Ok(req) = recv_broker_req(mut rx) else {
+            break
+        }
+        if req.api_key == wire.API_API_VERSIONS {
+            let body = build_api_versions_v3_body()
+            result.unwrap(send_broker_resp(mut tx, req.corr_id, false, view body))
+        } else if req.api_key == wire.API_METADATA {
+            let body = build_metadata_body(req.api_version, port_num, port_num, 1i32)
+            result.unwrap(send_broker_resp(mut tx, req.corr_id, req.api_version >= 9, view body))
+        } else if req.api_key == wire.API_INIT_PRODUCER_ID {
+            let mut body: Bytes = list.new()
+            wire.put_i32(mut body, 0i32)
+            wire.put_i16(mut body, wire.ERR_NONE)
+            wire.put_i64(mut body, 55i64)
+            wire.put_i16(mut body, 0i16)
+            wire.put_empty_tags(mut body)
+            result.unwrap(send_broker_resp(mut tx, req.corr_id, true, view body))
+        } else if req.api_key == wire.API_PRODUCE {
+            produce_calls += 1
+            let err = if produce_calls == 1 {
+                wire.ERR_OUT_OF_ORDER_SEQUENCE_NUMBER
+            } else {
+                wire.ERR_UNKNOWN_PRODUCER_ID
+            }
+            let body = build_produce_resp_body(req.api_version, "orders", 0i32, err, -1i64)
+            result.unwrap(send_broker_resp(mut tx, req.corr_id, req.api_version >= 9, view body))
+        }
+    }
+    assert(produce_calls == 2)
+}
+
+@test
+fn broker_idempotent_sequence_errors_surface_cleanly(tasks: Tasks) -> Result[(), ()] waits {
+    let (world, clock) = std.sim.world.new(301, 0, 0)
+    let (network, port) = provide.net(bytes 1048576)
+    let driver = task.spawn(tasks, bytes 262144, take world, drive_clock)
+    let net_srv = task.spawn(tasks, bytes 4194304, tasks, network, clock, take port, serve_sim_net)
+    let (l, addr) = result.unwrap(host.listen(network, std.net.localhost(0), 4))
+    let srv = task.spawn(tasks, bytes 4194304, take l, addr.port, seq_error_broker_task)
+
+    let cfg = kafka.ClientConfig(
+        seeds: ["127.0.0.1:\(addr.port)"],
+        client_id: "seq-err",
+        tls: None,
+        sasl: None,
+        max_in_flight: 1,
+        request_timeout_ms: 5000,
+    )
+    let mut client = result.unwrap(kafka.connect(network, clock, provide.random(302), take cfg))
+    let rec: List[
+        kafka.Record,
+    ] = [
+        kafka.Record(
+            topic: "orders",
+            partition: Some(0),
+            key: None,
+            value: Some(clone(b"x")),
+            headers: [],
+            timestamp_ms: 1700000000000i64,
+        ),
+    ]
+    if let Error(
+        kafka.Protocol(code1),
+    ) = kafka.produce(mut client, kafka.AcksAll, kafka.None, clone(rec), Never) {
+        assert(code1 == wire.ERR_OUT_OF_ORDER_SEQUENCE_NUMBER)
+    } else {
+        assert(false)
+    }
+    if let Error(
+        kafka.Protocol(code2),
+    ) = kafka.produce(mut client, kafka.AcksAll, kafka.None, rec, Never) {
+        assert(code2 == wire.ERR_UNKNOWN_PRODUCER_ID)
+    } else {
+        assert(false)
+    }
+
+    kafka.close(take client)
+    result.unwrap(task.join(take srv))
+    result.unwrap(task.join(take net_srv))
+    result.unwrap(task.join(take driver))
+    Ok(())
+}

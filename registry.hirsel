@@ -1,0 +1,94 @@
+pub type RegistryError = Http(String) | Status(u16, String) | Avro(avro.AvroError) | BadJson(String)
+
+pub type RegisteredSchema {
+    id: u32,
+    subject: Option[String],
+    version: Option[u32],
+    raw: String,
+    schema: avro.Schema
+}
+
+pub fn frame_encode(
+    schema_id: u32,
+    s: avro.Schema,
+    v: avro.Value,
+    mut out: Bytes,
+) -> Result[(), avro.AvroError] {
+    avro.frame_encode(schema_id, s, v, mut out)
+}
+
+pub fn frame_decode(data: View[Bytes]) -> Result[(u32, View[Bytes]), avro.AvroError] in data {
+    avro.frame_decode(data)
+}
+
+pub fn parse_schema_by_id_response(
+    id: u32,
+    body: View[String],
+) -> Result[RegisteredSchema, RegistryError] {
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(BadJson("malformed schema registry response"))
+        }
+        let Ok(raw) = std.json.text_field(doc, "schema") else {
+            return Error(BadJson("missing schema field"))
+        }
+        let schema = avro.parse_schema(raw) ?=> |e| Avro(e)
+        Ok(RegisteredSchema(
+            id: id,
+            subject: None,
+            version: None,
+            raw: take raw,
+            schema: take schema,
+        ))
+    }
+}
+
+pub fn parse_latest_version_response(
+    body: View[String],
+) -> Result[RegisteredSchema, RegistryError] {
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(BadJson("malformed version response"))
+        }
+        let Ok(id64) = std.json.u64_field(doc, "id") else {
+            return Error(BadJson("missing id field"))
+        }
+        let Ok(ver64) = std.json.u64_field(doc, "version") else {
+            return Error(BadJson("missing version field"))
+        }
+        let Ok(subject) = std.json.text_field(doc, "subject") else {
+            return Error(BadJson("missing subject field"))
+        }
+        let Ok(raw) = std.json.text_field(doc, "schema") else {
+            return Error(BadJson("missing schema field"))
+        }
+        let schema = avro.parse_schema(raw) ?=> |e| Avro(e)
+        Ok(RegisteredSchema(
+            id: int.truncate(id64),
+            subject: Some(take subject),
+            version: Some(int.truncate(ver64)),
+            raw: take raw,
+            schema: take schema,
+        ))
+    }
+}
+
+pub fn encode_register_request(schema_json: View[String]) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "schema", schema_json)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+pub fn parse_register_response(body: View[String]) -> Result[u32, RegistryError] {
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(BadJson("malformed register response"))
+        }
+        let Ok(id64) = std.json.u64_field(doc, "id") else {
+            return Error(BadJson("missing id field"))
+        }
+        Ok(int.truncate(id64))
+    }
+}

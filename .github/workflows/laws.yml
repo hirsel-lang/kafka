@@ -1,0 +1,35 @@
+name: Package laws
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: laws-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  laws:
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
+    with:
+      seed: bootstrap-58019dfa
+      seed-sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
+      required: |-
+        hirsel.ai/kafka@1/avro_laws/avro_canonical_form_and_rabin_vectors
+        hirsel.ai/kafka@1/avro_laws/avro_schema_evolution_matrix
+        hirsel.ai/kafka@1/avro_laws/avro_recursive_and_registry_framing
+        hirsel.ai/kafka@1/wire_laws/record_batch_v2_roundtrip_and_framing
+        hirsel.ai/kafka@1/wire_laws/scram_rfc7677_transcript_and_secret_verification
+        hirsel.ai/kafka@1/wire_laws/malformed_frame_and_avro_bounds
+        hirsel.ai/kafka@1/client_laws/broker_leader_move_and_idempotent_retry
+        hirsel.ai/kafka@1/client_laws/broker_scram_auth_and_bad_signature_rejection
+        hirsel.ai/kafka@1/client_laws/broker_idempotent_sequence_errors_surface_cleanly
+      floors: '{".":9}'

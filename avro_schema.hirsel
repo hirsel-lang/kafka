@@ -1,0 +1,772 @@
+pub type Schema =
+    Null
+    | Boolean
+    | Int
+    | Long
+    | Float
+    | Double
+    | Bytes
+    | String
+    | Fixed(String, u32)
+    | Enum(String, List[String], Option[String])
+    | Array(Box[Schema])
+    | Map(Box[Schema])
+    | Union(List[Schema])
+    | Record(String, List[String], List[Field])
+    | Named(String)
+
+pub type Field {
+    name: String,
+    aliases: List[String],
+    schema: Schema,
+    default: Option[Value]
+}
+
+pub type Value =
+    VNull
+    | VBool(bool)
+    | VInt(i32)
+    | VLong(i64)
+    | VFloat(f32)
+    | VDouble(f64)
+    | VBytes(Bytes)
+    | VString(String)
+    | VArray(List[Value])
+    | VMap(List[(String, Value)])
+    | VUnion(u32, Box[Value])
+    | VRecord(List[Value])
+
+pub type AvroError: key =
+    InvalidSchema(String)
+    | Incompatible(String)
+    | Truncated
+    | BadVarint
+    | BadUtf8
+    | BadUnionIndex(u32)
+    | DepthLimit
+
+pub fn array_schema(take item: Schema) -> Schema {
+    Array(box.new(take item))
+}
+
+pub fn map_schema(take val: Schema) -> Schema {
+    Map(box.new(take val))
+}
+
+pub fn union_val(index: u32, take val: Value) -> Value {
+    VUnion(index, box.new(take val))
+}
+
+const MAX_DEPTH: u64 = 64
+
+type ParseState {
+    defined: Map[String, Schema],
+    in_progress: Map[String, bool]
+}
+
+fn is_primitive_name(name: String) -> bool noalloc {
+    name == "null"
+        || name == "boolean"
+        || name == "int"
+        || name == "long"
+        || name == "float"
+        || name == "double"
+        || name == "bytes"
+        || name == "string"
+}
+
+fn parse_primitive(name: String) -> Option[Schema] noalloc {
+    if name == "null" {
+        Some(Null)
+    } else if name == "boolean" {
+        Some(Boolean)
+    } else if name == "int" {
+        Some(Int)
+    } else if name == "long" {
+        Some(Long)
+    } else if name == "float" {
+        Some(Float)
+    } else if name == "double" {
+        Some(Double)
+    } else if name == "bytes" {
+        Some(Bytes)
+    } else if name == "string" {
+        Some(String)
+    } else {
+        None
+    }
+}
+
+fn is_ident_start(b: u8) -> bool noalloc {
+    (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || b == b'_'
+}
+
+fn is_ident_cont(b: u8) -> bool noalloc {
+    is_ident_start(b) || (b >= b'0' && b <= b'9')
+}
+
+fn valid_simple_name(s: String) -> bool noalloc {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n == 0 || !is_ident_start(b[0]) {
+        return false
+    }
+    for i in 1u64 .. n {
+        if !is_ident_cont(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_fullname(s: String) -> bool noalloc {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n == 0 {
+        return false
+    }
+    let mut start = 0u64
+    let mut i = 0u64
+    while i <= n {
+        if i == n || b[i] == b'.' {
+            if i == start || !is_ident_start(b[start]) {
+                return false
+            }
+            for j in start + 1 .. i {
+                if !is_ident_cont(b[j]) {
+                    return false
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    true
+}
+
+fn has_dot(s: String) -> bool noalloc {
+    let b = string.as_bytes(s)
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b'.' {
+            return true
+        }
+    }
+    false
+}
+
+fn namespace_of_fullname(full: String) -> Option[String] {
+    let b = string.as_bytes(full)
+    let mut last_dot = 0u64
+    let mut found = false
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b'.' {
+            last_dot = i
+            found = true
+        }
+    }
+    if !found {
+        return None
+    }
+    match string.from_utf8(clone(list.slice(b, 0, last_dot))) {
+        Ok(ns) => Some(ns),
+        Error(_) => None,
+    }
+}
+
+fn resolve_name(
+    raw_name: String,
+    explicit_ns: Option[String],
+    enclosing_ns: Option[String],
+) -> Result[(String, Option[String]), AvroError] {
+    if is_primitive_name(raw_name) {
+        return Error(InvalidSchema("primitive name cannot be used as named type"))
+    }
+    if has_dot(raw_name) {
+        if !valid_fullname(raw_name) {
+            return Error(InvalidSchema("invalid fullname"))
+        }
+        let ns = namespace_of_fullname(raw_name)
+        return Ok((clone(raw_name), ns))
+    }
+    if !valid_simple_name(raw_name) {
+        return Error(InvalidSchema("invalid simple name"))
+    }
+    let eff_ns = match explicit_ns {
+        Some(ns) => if string.byte_len(ns) == 0 {
+            None
+        } else {
+            if !valid_fullname(ns) {
+                return Error(InvalidSchema("invalid namespace"))
+            }
+            Some(clone(ns))
+        },
+        None => clone(enclosing_ns),
+    }
+    match eff_ns {
+        Some(ns) => {
+            let mut full = clone(ns)
+            string.push(mut full, ".")
+            string.push(mut full, raw_name)
+            Ok((take full, Some(clone(ns))))
+        },
+        None => Ok((clone(raw_name), None)),
+    }
+}
+
+fn parse_string_array(node: std.json.Json, allow_dot: bool) -> Result[List[String], AvroError] {
+    let std.json.Arr(items) = node else {
+        return Error(InvalidSchema("expected string array"))
+    }
+    let mut out: List[String] = list.with_capacity(seq.len(items))
+    for item in items {
+        let Some(text) = std.json.as_text(item) else {
+            return Error(InvalidSchema("array element must be string"))
+        }
+        let s = clone(text)
+        if allow_dot {
+            if !valid_fullname(s) {
+                return Error(InvalidSchema("invalid alias"))
+            }
+        } else if !valid_simple_name(s) {
+            return Error(InvalidSchema("invalid symbol or field alias"))
+        }
+        list.push(mut out, take s)
+    }
+    Ok(take out)
+}
+
+fn parse_type_aliases(
+    obj: std.json.Json,
+    eff_ns: Option[String],
+) -> Result[List[String], AvroError] {
+    let Some(node) = std.json.field(obj, "aliases") else {
+        return Ok(list.new())
+    }
+    let raw = parse_string_array(node, true)?
+    let mut out: List[String] = list.with_capacity(list.len(raw))
+    for a in raw {
+        let (full, _) = resolve_name(a, None, clone(eff_ns))?
+        list.push(mut out, take full)
+    }
+    Ok(take out)
+}
+
+fn union_branch_key(s: Schema) -> String {
+    match s {
+        Null => "null",
+        Boolean => "boolean",
+        Int => "int",
+        Long => "long",
+        Float => "float",
+        Double => "double",
+        Bytes => "bytes",
+        String => "string",
+        Array(_) => "array",
+        Map(_) => "map",
+        Union(_) => "union",
+        Fixed(n, _) => "fixed:\(n)",
+        Enum(n, _, _) => "enum:\(n)",
+        Record(n, _, _) => "record:\(n)",
+        Named(n) => "named:\(n)",
+    }
+}
+
+fn iso8859_1_bytes(s: String) -> Result[Bytes, AvroError] {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    let mut out: Bytes = list.with_capacity(n)
+    let mut i = 0u64
+    while i < n {
+        let lead = b[i]
+        if lead < 0x80 {
+            list.push(mut out, lead)
+            i += 1
+        } else if (lead & 0xe0) == 0xc0 && i + 1 < n {
+            let cp: u32 = ((int.widen(lead) & 0x1f) << 6) | (int.widen(b[i + 1]) & 0x3f)
+            if cp > 0xff {
+                return Error(InvalidSchema("bytes default contains code point > U+00FF"))
+            }
+            list.push(mut out, int.truncate(cp))
+            i += 2
+        } else {
+            return Error(InvalidSchema("bytes default contains code point > U+00FF"))
+        }
+    }
+    Ok(take out)
+}
+
+fn parse_default_value(
+    node: std.json.Json,
+    schema: Schema,
+    state: ParseState,
+    depth: u64,
+) -> Result[Value, AvroError] {
+    if depth > MAX_DEPTH {
+        return Error(DepthLimit)
+    }
+    match schema {
+        Named(full) => match map.get(state.defined, full) {
+            Some(target) => parse_default_value(node, clone(target), state, depth + 1),
+            None => Error(InvalidSchema("cannot resolve recursive default")),
+        },
+        Null => if let std.json.Null = node {
+            Ok(VNull)
+        } else {
+            Error(InvalidSchema("null default must be JSON null"))
+        },
+        Boolean => match std.json.as_bool(node) {
+            Some(v) => Ok(VBool(v)),
+            None => Error(InvalidSchema("boolean default must be JSON bool")),
+        },
+        Int => match std.json.as_i64(node) {
+            Some(v) => if v >= -2147483648i64 && v <= 2147483647i64 {
+                Ok(VInt(int.truncate(v)))
+            } else {
+                Error(InvalidSchema("int default out of range"))
+            },
+            None => Error(InvalidSchema("int default must be JSON integer")),
+        },
+        Long => match std.json.as_i64(node) {
+            Some(v) => Ok(VLong(v)),
+            None => Error(InvalidSchema("long default must be JSON integer")),
+        },
+        Float => match std.json.as_f64(node) {
+            Some(v) => Ok(VFloat(float.narrow(v))),
+            None => Error(InvalidSchema("float default must be JSON number")),
+        },
+        Double => match std.json.as_f64(node) {
+            Some(v) => Ok(VDouble(v)),
+            None => Error(InvalidSchema("double default must be JSON number")),
+        },
+        String => match std.json.as_text(node) {
+            Some(t) => Ok(VString(clone(t))),
+            None => Error(InvalidSchema("string default must be JSON string")),
+        },
+        Bytes => match std.json.as_text(node) {
+            Some(t) => Ok(VBytes(iso8859_1_bytes(clone(t))?)),
+            None => Error(InvalidSchema("bytes default must be JSON string")),
+        },
+        Fixed(_, size) => match std.json.as_text(node) {
+            Some(t) => {
+                let raw = iso8859_1_bytes(clone(t))?
+                if list.len(raw) != int.widen(size) {
+                    return Error(InvalidSchema("fixed default length mismatch"))
+                }
+                Ok(VBytes(take raw))
+            },
+            None => Error(InvalidSchema("fixed default must be JSON string")),
+        },
+        Enum(_, symbols, _) => match std.json.as_text(node) {
+            Some(t) => {
+                let sym = clone(t)
+                let mut found = false
+                for s in symbols {
+                    if s == sym {
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    return Error(InvalidSchema("enum default not in symbols"))
+                }
+                Ok(VString(take sym))
+            },
+            None => Error(InvalidSchema("enum default must be JSON string")),
+        },
+        Array(item_schema) => {
+            let std.json.Arr(items) = node else {
+                return Error(InvalidSchema("array default must be JSON array"))
+            }
+            let item_s = box.unbox(clone(item_schema))
+            let mut out: List[Value] = list.with_capacity(seq.len(items))
+            for item in items {
+                list.push(mut out, parse_default_value(item, clone(item_s), state, depth + 1)?)
+            }
+            Ok(VArray(take out))
+        },
+        Map(val_schema) => {
+            let std.json.Obj(members) = node else {
+                return Error(InvalidSchema("map default must be JSON object"))
+            }
+            let val_s = box.unbox(clone(val_schema))
+            let mut out: List[(String, Value)] = list.with_capacity(seq.len(members))
+            for m in members {
+                let k = clone(text.as_string(m.key))
+                let v = parse_default_value(m.value, clone(val_s), state, depth + 1)?
+                list.push(mut out, (take k, take v))
+            }
+            Ok(VMap(take out))
+        },
+        Union(branches) => {
+            if list.len(branches) == 0 {
+                return Error(InvalidSchema("empty union"))
+            }
+            let v = parse_default_value(node, clone(branches[0]), state, depth + 1)?
+            Ok(VUnion(0u32, box.new(take v)))
+        },
+        Record(_, _, fields) => {
+            let std.json.Obj(_) = node else {
+                return Error(InvalidSchema("record default must be JSON object"))
+            }
+            let mut out: List[Value] = list.with_capacity(list.len(fields))
+            for f in fields {
+                match std.json.field(node, f.name) {
+                    Some(
+                        fnode,
+                    ) => list.push(
+                        mut out,
+                        parse_default_value(fnode, clone(f.schema), state, depth + 1)?,
+                    ),
+                    None => match f.default {
+                        Some(d) => list.push(mut out, clone(d)),
+                        None => return Error(InvalidSchema("missing field in record default")),
+                    },
+                }
+            }
+            Ok(VRecord(take out))
+        },
+    }
+}
+
+fn parse_node(
+    node: std.json.Json,
+    enclosing_ns: Option[String],
+    mut state: ParseState,
+    depth: u64,
+) -> Result[Schema, AvroError] {
+    if depth > MAX_DEPTH {
+        return Error(DepthLimit)
+    }
+    match node {
+        std.json.Str(t) => {
+            let name = clone(text.as_string(t))
+            if let Some(prim) = parse_primitive(name) {
+                return Ok(prim)
+            }
+            let (full, _) = resolve_name(name, None, enclosing_ns)?
+            if option.is_some(map.get(state.defined, full))
+                || option.is_some(map.get(state.in_progress, full)) {
+                Ok(Named(take full))
+            } else {
+                Error(InvalidSchema("undefined named type"))
+            }
+        },
+        std.json.Arr(items) => {
+            let n = seq.len(items)
+            if n == 0 {
+                return Error(InvalidSchema("union must have at least one branch"))
+            }
+            let mut branches: List[Schema] = list.with_capacity(n)
+            let mut seen_kinds: Map[String, bool] = map.new()
+            for item in items {
+                let branch = parse_node(item, clone(enclosing_ns), mut state, depth + 1)?
+                if let Union(_) = branch {
+                    return Error(InvalidSchema("union may not directly contain another union"))
+                }
+                let key = union_branch_key(branch)
+                if option.is_some(map.get(seen_kinds, key)) {
+                    return Error(InvalidSchema("duplicate branch type in union"))
+                }
+                map.insert(mut seen_kinds, take key, true)
+                list.push(mut branches, take branch)
+            }
+            Ok(Union(take branches))
+        },
+        std.json.Obj(_) => {
+            let Some(type_node) = std.json.field(node, "type") else {
+                return Error(InvalidSchema("schema object missing type"))
+            }
+            let Some(type_name_view) = std.json.as_text(type_node) else {
+                return Error(InvalidSchema("schema type attribute must be string"))
+            }
+            let type_name = clone(type_name_view)
+            if let Some(prim) = parse_primitive(type_name) {
+                return Ok(prim)
+            }
+            if type_name == "array" {
+                let Some(items_node) = std.json.field(node, "items") else {
+                    return Error(InvalidSchema("array schema missing items"))
+                }
+                let item_schema = parse_node(items_node, enclosing_ns, mut state, depth + 1)?
+                return Ok(Array(box.new(take item_schema)))
+            }
+            if type_name == "map" {
+                let Some(values_node) = std.json.field(node, "values") else {
+                    return Error(InvalidSchema("map schema missing values"))
+                }
+                let val_schema = parse_node(values_node, enclosing_ns, mut state, depth + 1)?
+                return Ok(Map(box.new(take val_schema)))
+            }
+            if type_name == "fixed" {
+                let Some(name_node) = std.json.field(node, "name") else {
+                    return Error(InvalidSchema("fixed schema missing name"))
+                }
+                let Some(raw_name) = std.json.as_text(name_node) else {
+                    return Error(InvalidSchema("fixed name must be string"))
+                }
+                let explicit_ns = match std.json.field(node, "namespace") {
+                    Some(ns_node) => match std.json.as_text(ns_node) {
+                        Some(ns_t) => Some(clone(ns_t)),
+                        None => return Error(InvalidSchema("namespace must be string")),
+                    },
+                    None => None,
+                }
+                let (full, _) = resolve_name(clone(raw_name), explicit_ns, enclosing_ns)?
+                if option.is_some(map.get(state.defined, full))
+                    || option.is_some(map.get(state.in_progress, full)) {
+                    return Error(InvalidSchema("duplicate named type"))
+                }
+                let Some(size_node) = std.json.field(node, "size") else {
+                    return Error(InvalidSchema("fixed schema missing size"))
+                }
+                let Some(size_i) = std.json.as_i64(size_node) else {
+                    return Error(InvalidSchema("fixed size must be integer"))
+                }
+                if size_i < 0 || size_i > 2147483647i64 {
+                    return Error(InvalidSchema("fixed size out of range"))
+                }
+                let s = Fixed(clone(full), int.truncate(size_i))
+                map.insert(mut state.defined, take full, clone(s))
+                return Ok(take s)
+            }
+            if type_name == "enum" {
+                let Some(name_node) = std.json.field(node, "name") else {
+                    return Error(InvalidSchema("enum schema missing name"))
+                }
+                let Some(raw_name) = std.json.as_text(name_node) else {
+                    return Error(InvalidSchema("enum name must be string"))
+                }
+                let explicit_ns = match std.json.field(node, "namespace") {
+                    Some(ns_node) => match std.json.as_text(ns_node) {
+                        Some(ns_t) => Some(clone(ns_t)),
+                        None => return Error(InvalidSchema("namespace must be string")),
+                    },
+                    None => None,
+                }
+                let (full, _) = resolve_name(clone(raw_name), explicit_ns, enclosing_ns)?
+                if option.is_some(map.get(state.defined, full))
+                    || option.is_some(map.get(state.in_progress, full)) {
+                    return Error(InvalidSchema("duplicate named type"))
+                }
+                let Some(syms_node) = std.json.field(node, "symbols") else {
+                    return Error(InvalidSchema("enum schema missing symbols"))
+                }
+                let symbols = parse_string_array(syms_node, false)?
+                let mut seen_syms: Map[String, bool] = map.new()
+                for sym in symbols {
+                    if option.is_some(map.get(seen_syms, sym)) {
+                        return Error(InvalidSchema("duplicate enum symbol"))
+                    }
+                    map.insert(mut seen_syms, clone(sym), true)
+                }
+                let def_sym = match std.json.field(node, "default") {
+                    Some(dnode) => match std.json.as_text(dnode) {
+                        Some(dt) => {
+                            let ds = clone(dt)
+                            if option.is_none(map.get(seen_syms, ds)) {
+                                return Error(InvalidSchema("enum default not in symbols"))
+                            }
+                            Some(take ds)
+                        },
+                        None => return Error(InvalidSchema("enum default must be string")),
+                    },
+                    None => None,
+                }
+                let s = Enum(clone(full), take symbols, take def_sym)
+                map.insert(mut state.defined, take full, clone(s))
+                return Ok(take s)
+            }
+            if type_name == "record" {
+                let Some(name_node) = std.json.field(node, "name") else {
+                    return Error(InvalidSchema("record schema missing name"))
+                }
+                let Some(raw_name) = std.json.as_text(name_node) else {
+                    return Error(InvalidSchema("record name must be string"))
+                }
+                let explicit_ns = match std.json.field(node, "namespace") {
+                    Some(ns_node) => match std.json.as_text(ns_node) {
+                        Some(ns_t) => Some(clone(ns_t)),
+                        None => return Error(InvalidSchema("namespace must be string")),
+                    },
+                    None => None,
+                }
+                let (full, eff_ns) = resolve_name(clone(raw_name), explicit_ns, enclosing_ns)?
+                if option.is_some(map.get(state.defined, full))
+                    || option.is_some(map.get(state.in_progress, full)) {
+                    return Error(InvalidSchema("duplicate named type"))
+                }
+                let aliases = parse_type_aliases(node, clone(eff_ns))?
+                let Some(fields_node) = std.json.field(node, "fields") else {
+                    return Error(InvalidSchema("record schema missing fields"))
+                }
+                let std.json.Arr(field_items) = fields_node else {
+                    return Error(InvalidSchema("record fields must be array"))
+                }
+                map.insert(mut state.in_progress, clone(full), true)
+                let mut fields: List[Field] = list.with_capacity(seq.len(field_items))
+                let mut seen_fields: Map[String, bool] = map.new()
+                for fitem in field_items {
+                    let std.json.Obj(_) = fitem else {
+                        return Error(InvalidSchema("record field must be object"))
+                    }
+                    let Some(fn_node) = std.json.field(fitem, "name") else {
+                        return Error(InvalidSchema("record field missing name"))
+                    }
+                    let Some(fn_view) = std.json.as_text(fn_node) else {
+                        return Error(InvalidSchema("record field name must be string"))
+                    }
+                    let fname = clone(fn_view)
+                    if !valid_simple_name(fname) {
+                        return Error(InvalidSchema("invalid field name"))
+                    }
+                    if option.is_some(map.get(seen_fields, fname)) {
+                        return Error(InvalidSchema("duplicate field name"))
+                    }
+                    map.insert(mut seen_fields, clone(fname), true)
+                    let Some(ft_node) = std.json.field(fitem, "type") else {
+                        return Error(InvalidSchema("record field missing type"))
+                    }
+                    let fschema = parse_node(ft_node, clone(eff_ns), mut state, depth + 1)?
+                    let faliases = match std.json.field(fitem, "aliases") {
+                        Some(anode) => parse_string_array(anode, false)?,
+                        None => list.new(),
+                    }
+                    let fdefault = match std.json.field(fitem, "default") {
+                        Some(
+                            dnode,
+                        ) => Some(parse_default_value(dnode, clone(fschema), state, depth + 1)?),
+                        None => None,
+                    }
+                    list.push(
+                        mut fields,
+                        Field(
+                            name: take fname,
+                            aliases: take faliases,
+                            schema: take fschema,
+                            default: take fdefault,
+                        ),
+                    )
+                }
+                let _ = map.remove(mut state.in_progress, full)
+                let s = Record(clone(full), take aliases, take fields)
+                map.insert(mut state.defined, take full, clone(s))
+                return Ok(take s)
+            }
+            Error(InvalidSchema("unknown schema type"))
+        },
+        std.json.Null
+            | std.json.False
+            | std.json.True
+            | std.json.Num(
+                ..,
+            ) => Error(InvalidSchema("schema must be JSON string, array, or object")),
+    }
+}
+
+pub fn parse_schema(json: View[String]) -> Result[Schema, AvroError] {
+    region r {
+        let doc = match std.json.parse_with_limits(r, json, std.json.Limits(max_depth: 128)) {
+            Ok(d) => d,
+            Error(std.json.Depth) => return Error(DepthLimit),
+            Error(
+                std.json.Syntax(..)
+                    | std.json.NotFinite(..)
+                    | std.json.Build(..)
+                    | std.json.WrongKind(..)
+                    | std.json.IntegerRange(..),
+            ) => return Error(InvalidSchema("malformed JSON")),
+        }
+        let mut state = ParseState(defined: map.new(), in_progress: map.new())
+        parse_node(doc, None, mut state, 0)
+    }
+}
+
+fn push_canonical_schema(s: Schema, mut seen: Map[String, bool], mut out: String) {
+    match s {
+        Null => string.push(mut out, "\"null\""),
+        Boolean => string.push(mut out, "\"boolean\""),
+        Int => string.push(mut out, "\"int\""),
+        Long => string.push(mut out, "\"long\""),
+        Float => string.push(mut out, "\"float\""),
+        Double => string.push(mut out, "\"double\""),
+        Bytes => string.push(mut out, "\"bytes\""),
+        String => string.push(mut out, "\"string\""),
+        Named(full) => std.json.push_quoted(mut out, full),
+        Fixed(full, size) => if option.is_some(map.get(seen, full)) {
+            std.json.push_quoted(mut out, full)
+        } else {
+            map.insert(mut seen, clone(full), true)
+            string.push(mut out, "{\"name\":")
+            std.json.push_quoted(mut out, full)
+            string.push(mut out, ",\"type\":\"fixed\",\"size\":")
+            string.push(mut out, "\(size)")
+            string.push(mut out, "}")
+        },
+        Enum(full, symbols, _) => if option.is_some(map.get(seen, full)) {
+            std.json.push_quoted(mut out, full)
+        } else {
+            map.insert(mut seen, clone(full), true)
+            string.push(mut out, "{\"name\":")
+            std.json.push_quoted(mut out, full)
+            string.push(mut out, ",\"type\":\"enum\",\"symbols\":[")
+            for i in 0u64 .. list.len(symbols) {
+                if i > 0 {
+                    string.push(mut out, ",")
+                }
+                std.json.push_quoted(mut out, symbols[i])
+            }
+            string.push(mut out, "]}")
+        },
+        Array(items) => {
+            string.push(mut out, "{\"type\":\"array\",\"items\":")
+            push_canonical_schema(box.unbox(clone(items)), mut seen, mut out)
+            string.push(mut out, "}")
+        },
+        Map(values) => {
+            string.push(mut out, "{\"type\":\"map\",\"values\":")
+            push_canonical_schema(box.unbox(clone(values)), mut seen, mut out)
+            string.push(mut out, "}")
+        },
+        Union(branches) => {
+            string.push(mut out, "[")
+            for i in 0u64 .. list.len(branches) {
+                if i > 0 {
+                    string.push(mut out, ",")
+                }
+                push_canonical_schema(branches[i], mut seen, mut out)
+            }
+            string.push(mut out, "]")
+        },
+        Record(full, _, fields) => if option.is_some(map.get(seen, full)) {
+            std.json.push_quoted(mut out, full)
+        } else {
+            map.insert(mut seen, clone(full), true)
+            string.push(mut out, "{\"name\":")
+            std.json.push_quoted(mut out, full)
+            string.push(mut out, ",\"type\":\"record\",\"fields\":[")
+            for i in 0u64 .. list.len(fields) {
+                if i > 0 {
+                    string.push(mut out, ",")
+                }
+                string.push(mut out, "{\"name\":")
+                std.json.push_quoted(mut out, fields[i].name)
+                string.push(mut out, ",\"type\":")
+                push_canonical_schema(fields[i].schema, mut seen, mut out)
+                string.push(mut out, "}")
+            }
+            string.push(mut out, "]}")
+        },
+    }
+}
+
+pub fn canonical_form(s: Schema) -> String {
+    let mut seen: Map[String, bool] = map.new()
+    let mut out = string.new()
+    push_canonical_schema(s, mut seen, mut out)
+    take out
+}
+
+pub fn fingerprint_rabin(s: Schema) -> u64 {
+    let cf = canonical_form(s)
+    std.crc64avro.fingerprint(string.as_bytes(cf))
+}
