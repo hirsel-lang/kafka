@@ -548,6 +548,62 @@ fn malformed_frame_and_avro_bounds() {
         assert(false)
     }
 
+    let tree = result
+        .unwrap(avro.parse_schema(
+        "{\"type\":\"record\",\"name\":\"R\",\"fields\":[{\"name\":\"ts\",\"type\":{\"type\":\"array\",\"items\":{\"type\":\"record\",\"name\":\"T\",\"fields\":[{\"name\":\"a\",\"type\":[\"null\",\"T\"]},{\"name\":\"b\",\"type\":[\"null\",\"T\"]},{\"name\":\"c\",\"type\":[\"null\",\"T\"]},{\"name\":\"d\",\"type\":[\"null\",\"T\"]}]}}},{\"name\":\"k\",\"type\":\"int\"}]}",
+    ))
+    let tree_msg = b"\x02\x00\x00\x00\x00\x00\x0e"
+    let avro.VRecord(tree_fields) = result.unwrap(avro.decode(tree, tree, tree_msg)) else {
+        return assert(false)
+    }
+    let avro.VArray(nodes) = tree_fields[0] else {
+        return assert(false)
+    }
+    assert(list.len(nodes) == 1)
+    let avro.VRecord(kids) = nodes[0] else {
+        return assert(false)
+    }
+    assert(list.len(kids) == 4)
+    for kid in kids {
+        if let avro.VUnion(0, _) = kid {} else {
+            assert(false)
+        }
+    }
+    if let avro.VInt(7) = tree_fields[1] {} else {
+        assert(false)
+    }
+    let k_only = result
+        .unwrap(avro.parse_schema(
+        "{\"type\":\"record\",\"name\":\"R\",\"fields\":[{\"name\":\"k\",\"type\":\"int\"}]}",
+    ))
+    let avro.VRecord(k_fields) = result.unwrap(avro.decode(tree, k_only, tree_msg)) else {
+        return assert(false)
+    }
+    if let avro.VInt(7) = k_fields[0] {} else {
+        assert(false)
+    }
+
+    let mut doubling_json = "\"int\""
+    for i in 0u32 .. 30 {
+        let inner = if i == 0 {
+            "int"
+        } else {
+            "D\(i - 1)"
+        }
+        doubling_json = "{\"type\":\"record\",\"name\":\"D\(i)\",\"fields\":[{\"name\":\"x\",\"type\":\(doubling_json)},{\"name\":\"y\",\"type\":\"\(inner)\"}]}"
+    }
+    let doubling = result.unwrap(avro.parse_schema(doubling_json))
+    let doubling_arr = avro.array_schema(clone(doubling))
+    let doubling_map = avro.map_schema(take doubling)
+    let avro.VArray(items) = result.unwrap(avro.decode(doubling_arr, doubling_arr, b"\x00")) else {
+        return assert(false)
+    }
+    assert(list.len(items) == 0)
+    let avro.VMap(entries) = result.unwrap(avro.decode(doubling_map, doubling_map, b"\x00")) else {
+        return assert(false)
+    }
+    assert(list.len(entries) == 0)
+
     let mut lz4_bomb: Bytes = list.new()
     list.put_word_le(mut lz4_bomb, 0x184d2204u32)
     list.push(mut lz4_bomb, 0x68u8)

@@ -1,42 +1,17 @@
 const MAX_COLLECTION_ITEMS: u64 = 1048576
 
-fn min_avro_wire_bytes(root: Schema, s: Schema, depth: u64) -> u64 noalloc {
-    if depth > MAX_DEPTH {
-        return 0
-    }
+fn min_item_bytes(s: Schema) -> u64 noalloc {
     match s {
-        Null => 0,
-        Boolean | Int | Long | Bytes | String | Enum(..) | Array(_) | Map(_) => 1,
+        Null | Named(_) => 0,
+        Record(_, _, fields) => if list.len(fields) == 0 {
+            0
+        } else {
+            min_item_bytes(fields[0].schema)
+        },
+        Boolean | Int | Long | Bytes | String | Enum(..) | Array(_) | Map(_) | Union(_) => 1,
         Float => 4,
         Double => 8,
         Fixed(_, size) => int.widen(size),
-        Union(branches) => {
-            if list.len(branches) == 0 {
-                return 1
-            }
-            let mut best = min_avro_wire_bytes(root, branches[0], depth + 1)
-            for i in 1u64 .. list.len(branches) {
-                let cur = min_avro_wire_bytes(root, branches[i], depth + 1)
-                if cur < best {
-                    best = cur
-                }
-            }
-            int.saturating_add(1, best)
-        },
-        Record(_, _, fields) => {
-            let mut sum = 0u64
-            for i in 0u64 .. list.len(fields) {
-                sum = int.saturating_add(
-                    sum,
-                    min_avro_wire_bytes(root, fields[i].schema, depth + 1),
-                )
-            }
-            sum
-        },
-        Named(full) => match find_named(root, full, 0) {
-            Some(target) => min_avro_wire_bytes(root, target, depth + 1),
-            None => 0,
-        },
     }
 }
 
@@ -493,10 +468,6 @@ fn skip_avro(
                     if n > MAX_COLLECTION_ITEMS - total {
                         return Error(Incompatible("array item bound exceeded"))
                     }
-                    let item_min = min_avro_wire_bytes(root, item_schema, 0)
-                    if item_min > 0 && n > (end - pos) / item_min {
-                        return Error(Truncated)
-                    }
                     total += n
                     for _ in 0u64 .. n {
                         skip_avro(root, item_schema, data, mut pos, depth + 1)?
@@ -528,10 +499,6 @@ fn skip_avro(
                     let n: u64 = int.truncate(count)
                     if n > MAX_COLLECTION_ITEMS - total {
                         return Error(Incompatible("map item bound exceeded"))
-                    }
-                    let entry_min = int.saturating_add(1, min_avro_wire_bytes(root, val_schema, 0))
-                    if n > (end - pos) / entry_min {
-                        return Error(Truncated)
                     }
                     total += n
                     for _ in 0u64 .. n {
@@ -949,7 +916,7 @@ fn decode_value(
             Error(Incompatible("expected Enum reader"))
         },
         Array(w_item) => if let Array(r_item) = r {
-            let item_min = min_avro_wire_bytes(w_root, w_item, 0)
+            let item_min = min_item_bytes(w_item)
             let mut out: List[Value] = list.new()
             loop {
                 let raw_count = read_zigzag64(data, mut pos)?
@@ -1003,7 +970,7 @@ fn decode_value(
             Error(Incompatible("expected Array reader"))
         },
         Map(w_val) => if let Map(r_val) = r {
-            let entry_min = int.saturating_add(1, min_avro_wire_bytes(w_root, w_val, 0))
+            let entry_min = 1 + min_item_bytes(w_val)
             let mut out: List[(String, Value)] = list.new()
             loop {
                 let raw_count = read_zigzag64(data, mut pos)?
